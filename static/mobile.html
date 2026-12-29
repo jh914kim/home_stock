@@ -772,6 +772,53 @@
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
     }
 
+    .holdings-header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* 대체거래소(NXT) ON/OFF 토글 버튼 */
+    .nxt-toggle-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid #dee2e6;
+      background: #f1f3f5;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      line-height: 1.2;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      font-family: inherit;
+    }
+
+    .nxt-toggle-btn .nxt-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: #adb5bd;
+      transition: all 0.15s ease;
+    }
+
+    .nxt-toggle-btn.active {
+      background: #e7f5ff;
+      border-color: #a5d8ff;
+      color: var(--toss-blue);
+      box-shadow: 0 1px 2px rgba(49, 130, 246, 0.1);
+    }
+
+    .nxt-toggle-btn.active .nxt-dot {
+      background: #12b886;
+      box-shadow: 0 0 0 2px rgba(18, 184, 134, 0.22);
+    }
+
     /* 검색 & 정렬 바 */
     .controls-row {
       display: flex;
@@ -1758,9 +1805,15 @@
           <span>보유 종목</span>
           <span class="holdings-count" id="holdingsCount">0</span>
         </div>
-        <div class="price-mode-toggle" id="priceModeToggle" title="보유 종목 금액 표시 모드 변경">
-          <button type="button" class="price-mode-btn active" data-mode="price">현 시세</button>
-          <button type="button" class="price-mode-btn" data-mode="mv">평가금액</button>
+        <div class="holdings-header-actions">
+          <button type="button" class="nxt-toggle-btn active" id="nxtModeToggle" title="대체거래소(NXT) 시세 반영 ON/OFF">
+            <span class="nxt-dot"></span>
+            <span id="nxtModeText">NXT ON</span>
+          </button>
+          <div class="price-mode-toggle" id="priceModeToggle" title="보유 종목 금액 표시 모드 변경">
+            <button type="button" class="price-mode-btn active" data-mode="price">현 시세</button>
+            <button type="button" class="price-mode-btn" data-mode="mv">평가금액</button>
+          </div>
         </div>
       </div>
 
@@ -2058,7 +2111,8 @@
       weightMode: 'mv', // 'mv' | 'purchase'
       profitMode: 'amt', // 'amt' | 'rate'
       overseasEtfAsUs: false, // 디폴트: PC와 동일하게 미체크(false)
-      holdingsPriceMode: localStorage.getItem('holdings_price_mode') || 'price' // 'price' (현 시세, 기본값) | 'mv' (평가금액)
+      holdingsPriceMode: localStorage.getItem('holdings_price_mode') || 'price', // 'price' (현 시세, 기본값) | 'mv' (평가금액)
+      nxtEnabled: localStorage.getItem('holdings_nxt_mode') !== '0' // 대체거래소(NXT) 시세 반영 여부 (기본값 ON)
     };
 
     // 차트 인스턴스들
@@ -2129,13 +2183,15 @@
       }
 
       try {
+        const nxtParam = state.nxtEnabled ? '1' : '0';
         const [dashRes, capRes] = await Promise.all([
-          fetch(`/api/dashboard?scope=${state.scope}${force ? '&refresh=1' : ''}`, { credentials: 'same-origin' }),
+          fetch(`/api/dashboard?scope=${state.scope}&nxt=${nxtParam}${force ? '&refresh=1' : ''}`, { credentials: 'same-origin' }),
           fetch('/api/capital', { credentials: 'same-origin' })
         ]);
 
         if (!dashRes.ok) throw new Error('대시보드 데이터를 가져오지 못했습니다.');
         state.dashboard = await dashRes.json();
+        applyNxtModeToState();
 
         if (capRes.ok) {
           state.capital = await capRes.json();
@@ -2484,11 +2540,45 @@
       state.filteredItems = items;
     }
 
+    function applyNxtModeToState() {
+      const d = state.dashboard;
+      if (!d) return;
+      const isOn = !!state.nxtEnabled;
+      const modeKey = isOn ? 'nxtOn' : 'nxtOff';
+      if (d.modeSummaries && d.modeSummaries[modeKey]) {
+        if (d.modeSummaries[modeKey].totalKrw && d.totalKrw) {
+          Object.assign(d.totalKrw, d.modeSummaries[modeKey].totalKrw);
+        }
+        if (d.modeSummaries[modeKey].krwMarket && d.krwMarket) {
+          Object.assign(d.krwMarket, d.modeSummaries[modeKey].krwMarket);
+        }
+      }
+      const items = d.items || [];
+      const totalMvKrw = (d.totalKrw && d.totalKrw.marketValue) || 0;
+      items.forEach(it => {
+        const m = isOn ? it.nxtMetrics : it.krxMetrics;
+        if (m) {
+          Object.assign(it, m);
+        }
+        if (totalMvKrw > 0) {
+          it.weightByMarketValuePct = ((it.marketValueKrw || 0) / totalMvKrw) * 100.0;
+        }
+      });
+    }
+
+    function updateNxtModeUI() {
+      const btn = document.getElementById('nxtModeToggle');
+      const txt = document.getElementById('nxtModeText');
+      if (btn) btn.classList.toggle('active', !!state.nxtEnabled);
+      if (txt) txt.textContent = state.nxtEnabled ? 'NXT ON' : 'NXT OFF';
+    }
+
     function updatePriceModeUI() {
       const mode = state.holdingsPriceMode || 'price';
       document.querySelectorAll('#priceModeToggle .price-mode-btn').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.mode === mode);
       });
+      updateNxtModeUI();
     }
 
     // 종목 상세 바텀시트 열기
@@ -3487,6 +3577,19 @@
           localStorage.setItem('holdings_price_mode', mode);
           updatePriceModeUI();
           renderHoldings();
+        });
+      }
+
+      // 6-2. 대체거래소(NXT) 시세 ON/OFF 토글
+      const nxtModeToggle = document.getElementById('nxtModeToggle');
+      if (nxtModeToggle) {
+        nxtModeToggle.addEventListener('click', () => {
+          state.nxtEnabled = !state.nxtEnabled;
+          localStorage.setItem('holdings_nxt_mode', state.nxtEnabled ? '1' : '0');
+          applyNxtModeToState();
+          updateNxtModeUI();
+          render();
+          showToast(state.nxtEnabled ? '대체거래소(NXT) 시세 반영 ON' : '대체거래소(NXT) 시세 OFF (KRX 정규장 기준)');
         });
       }
 

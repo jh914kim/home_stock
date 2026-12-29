@@ -423,21 +423,165 @@ def save_ria_holdings(data):
     RIA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+_CAPITAL_LOCK = threading.RLock()
+
+KR_FIXED_HOLIDAYS = {
+    (1, 1),   # 신정
+    (3, 1),   # 삼일절
+    (5, 5),   # 어린이날
+    (6, 6),   # 현충일
+    (8, 15),  # 광복절
+    (10, 3),  # 개천절
+    (10, 9),  # 한글날
+    (12, 25), # 성탄절
+}
+
+# 음력 공휴일(설날/부처님오신날/추석), 대체공휴일 및 전국선거일 (2026~2030)
+KR_EXTRA_HOLIDAYS = {
+    # 2026
+    "2026-02-16", "2026-02-17", "2026-02-18",
+    "2026-03-02", "2026-05-24", "2026-05-25",
+    "2026-06-03", "2026-08-17",
+    "2026-09-24", "2026-09-25", "2026-09-26",
+    "2026-10-05",
+    # 2027
+    "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09",
+    "2027-05-13", "2027-08-16",
+    "2027-09-14", "2027-09-15", "2027-09-16",
+    "2027-10-04", "2027-10-11", "2027-12-27",
+    # 2028
+    "2028-01-26", "2028-01-27", "2028-01-28",
+    "2028-04-12", "2028-05-02",
+    "2028-10-02", "2028-10-03", "2028-10-04", "2028-10-05",
+    # 2029
+    "2029-02-12", "2029-02-13", "2029-02-14",
+    "2029-05-07", "2029-05-20", "2029-05-21",
+    "2029-09-21", "2029-09-22", "2029-09-23", "2029-09-24",
+    # 2030
+    "2030-02-02", "2030-02-03", "2030-02-04", "2030-02-05",
+    "2030-05-09", "2030-06-05",
+    "2030-09-11", "2030-09-12", "2030-09-13",
+}
+
+
+def is_kr_non_business_day(d: datetime.date) -> bool:
+    if d.weekday() >= 5:  # Saturday(5), Sunday(6)
+        return True
+    if (d.month, d.day) in KR_FIXED_HOLIDAYS:
+        return True
+    if d.strftime("%Y-%m-%d") in KR_EXTRA_HOLIDAYS:
+        return True
+    return False
+
+
+def resolve_recurring_deposit_date(year: int, month: int, day_of_month: int, holiday_rule: str = "PREV_BUSINESS_DAY") -> datetime.date:
+    # Clamp day_of_month to the last day of the given month
+    next_month = datetime.date(year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1)
+    last_day = (next_month - datetime.timedelta(days=1)).day
+    d = datetime.date(year, month, min(max(1, int(day_of_month)), last_day))
+    if holiday_rule == "PREV_BUSINESS_DAY":
+        while is_kr_non_business_day(d):
+            d -= datetime.timedelta(days=1)
+    elif holiday_rule == "NEXT_BUSINESS_DAY":
+        while is_kr_non_business_day(d):
+            d += datetime.timedelta(days=1)
+    return d
+
+
 def load_capital_ledger():
-    if not CAPITAL_FILE.exists():
-        return {"baseSummary": {}, "manualTransactions": []}
-    try:
-        return json.loads(CAPITAL_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {"baseSummary": {}, "manualTransactions": []}
+    with _CAPITAL_LOCK:
+        if not CAPITAL_FILE.exists():
+            return {"baseSummary": {}, "manualTransactions": [], "recurringRules": []}
+        try:
+            data = json.loads(CAPITAL_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return {"baseSummary": {}, "manualTransactions": [], "recurringRules": []}
+            data.setdefault("baseSummary", {})
+            data.setdefault("manualTransactions", [])
+            data.setdefault("recurringRules", [])
+            return data
+        except Exception:
+            return {"baseSummary": {}, "manualTransactions": [], "recurringRules": []}
 
 
 def save_capital_ledger(data):
-    CAPITAL_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _CAPITAL_LOCK:
+        CAPITAL_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def sync_recurring_capital_transactions(ledger=None):
+    with _CAPITAL_LOCK:
+        if ledger is None:
+            ledger = load_capital_ledger()
+        rules = ledger.get("recurringRules") or []
+        if not rules:
+            return ledger
+
+        manual_txs = ledger.setdefault("manualTransactions", [])
+        existing_ids = {t.get("id") for t in manual_txs if t.get("id")}
+        skipped_ids = set(ledger.get("skippedAutoIds") or [])
+
+        today = datetime.date.today()
+        changed = False
+
+        for rule in rules:
+            if not rule.get("enabled", True):
+                continue
+            rule_id = (rule.get("id") or "").strip()
+            start_ym = (rule.get("startMonth") or "").strip()
+            amount = to_float(rule.get("amount"), 0.0)
+            day_of_month = int(rule.get("dayOfMonth") or 21)
+            holiday_rule = (rule.get("holidayRule") or "PREV_BUSINESS_DAY").strip().upper()
+            tx_type = (rule.get("type") or "DEPOSIT").strip().upper()
+            account = (rule.get("account") or "기타").strip()
+            memo_base = (rule.get("memo") or "정기 자동적립").strip()
+
+            if not rule_id or amount <= 0 or len(start_ym) != 7 or "-" not in start_ym:
+                continue
+
+            try:
+                y, m = int(start_ym[:4]), int(start_ym[5:7])
+            except ValueError:
+                continue
+
+            end_ym = (rule.get("endMonth") or "").strip()
+
+            while (y, m) <= (today.year, today.month):
+                ym_str = f"{y:04d}-{m:02d}"
+                if end_ym and ym_str > end_ym:
+                    break
+                eff_date = resolve_recurring_deposit_date(y, m, day_of_month, holiday_rule)
+                if eff_date <= today:
+                    tx_id = f"auto_{rule_id}_{ym_str}"
+                    if tx_id not in existing_ids and tx_id not in skipped_ids:
+                        manual_txs.append({
+                            "id": tx_id,
+                            "date": eff_date.strftime("%Y-%m-%d"),
+                            "type": tx_type,
+                            "account": account,
+                            "amount": amount,
+                            "memo": f"{memo_base} ({ym_str})",
+                            "autoGenerated": True,
+                            "ruleId": rule_id,
+                            "ruleMonth": ym_str,
+                            "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        existing_ids.add(tx_id)
+                        changed = True
+                if m == 12:
+                    y += 1
+                    m = 1
+                else:
+                    m += 1
+
+        if changed:
+            manual_txs.sort(key=lambda t: (t.get("date") or "", t.get("createdAt") or ""), reverse=True)
+            save_capital_ledger(ledger)
+        return ledger
 
 
 def get_capital_summary():
-    ledger = load_capital_ledger()
+    ledger = sync_recurring_capital_transactions(load_capital_ledger())
     base_summary = ledger.get("baseSummary", {})
     manual_txs = ledger.get("manualTransactions", [])
 
@@ -463,6 +607,7 @@ def get_capital_summary():
         "totalNetCapitalKrw": total_net,
         "baseSummary": base_summary,
         "manualTransactions": manual_txs,
+        "recurringRules": ledger.get("recurringRules", []),
     }
 
 
@@ -565,7 +710,7 @@ class TossApiClient:
         self._accounts_cached_at = now
         return self._accounts_cache
 
-    def get_daily_candles_extended(self, symbol, pages=4):
+    def get_daily_candles_extended(self, symbol, pages=4, force_refresh=False):
         now = time.time()
         disk_cache_file = BASE_DIR / "candles_cache.json"
         with self._candles_lock:
@@ -579,7 +724,8 @@ class TossApiClient:
             cached = self._candles_cache.get(symbol)
             min_expected = 150 if pages > 1 else 20
             if (
-                cached
+                not force_refresh
+                and cached
                 and (now - cached.get("ts", 0) < 21600)
                 and len(cached.get("candles") or []) >= min_expected
                 and cached.get("pages", 1) >= pages
@@ -611,11 +757,25 @@ class TossApiClient:
 
         if all_candles:
             with self._candles_lock:
-                self._candles_cache[symbol] = {
-                    "ts": now,
-                    "pages": pages,
-                    "candles": all_candles,
-                }
+                prev_entry = self._candles_cache.get(symbol) or {}
+                prev_candles = prev_entry.get("candles") or []
+                prev_pages = prev_entry.get("pages", 1)
+                if prev_candles and pages < prev_pages:
+                    seen_ts = {c.get("timestamp") for c in all_candles if c.get("timestamp")}
+                    merged_candles = list(all_candles) + [
+                        c for c in prev_candles if c.get("timestamp") not in seen_ts
+                    ]
+                    self._candles_cache[symbol] = {
+                        "ts": now,
+                        "pages": prev_pages,
+                        "candles": merged_candles,
+                    }
+                else:
+                    self._candles_cache[symbol] = {
+                        "ts": now,
+                        "pages": max(pages, prev_pages),
+                        "candles": all_candles,
+                    }
                 try:
                     disk_cache_file.write_text(
                         json.dumps(self._candles_cache, ensure_ascii=False),
@@ -1242,9 +1402,136 @@ def to_float(val, default=0.0):
     if val is None or val == "":
         return default
     try:
+        if isinstance(val, str):
+            val = val.replace(",", "").strip()
         return float(val)
     except (ValueError, TypeError):
         return default
+
+
+_NAVER_QUOTES_LOCK = threading.Lock()
+_NAVER_QUOTES_CACHE = {"ts": 0.0, "data": {}}
+
+
+def fetch_naver_domestic_quotes(symbols, force_refresh=False) -> dict:
+    kr_syms = sorted({(s or "").strip().upper() for s in symbols if is_kr_symbol(s)})
+    if not kr_syms:
+        return {}
+    now = time.time()
+    with _NAVER_QUOTES_LOCK:
+        if (
+            not force_refresh
+            and (now - _NAVER_QUOTES_CACHE["ts"] < 10.0)
+            and all(s in _NAVER_QUOTES_CACHE["data"] for s in kr_syms)
+        ):
+            return dict(_NAVER_QUOTES_CACHE["data"])
+
+    url = "https://polling.finance.naver.com/api/realtime/domestic/stock/" + ",".join(kr_syms)
+    result = {}
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        for d in payload.get("datas") or []:
+            sym = (d.get("itemCode") or d.get("symbolCode") or "").strip().upper()
+            if not sym:
+                continue
+            krx_p = to_float(d.get("closePriceRaw") or d.get("closePrice"), 0.0)
+            krx_chg = to_float(d.get("compareToPreviousClosePriceRaw") or d.get("compareToPreviousClosePrice"), 0.0)
+            krx_rt = to_float(d.get("fluctuationsRatioRaw") or d.get("fluctuationsRatio"), 0.0)
+            krx_code = str((d.get("compareToPreviousPrice") or {}).get("code") or "")
+            if krx_code in ("4", "5"):
+                if krx_chg > 0:
+                    krx_chg = -krx_chg
+                if krx_rt > 0:
+                    krx_rt = -krx_rt
+
+            ov = d.get("overMarketPriceInfo") or {}
+            ov_p = to_float(ov.get("overPrice"), 0.0)
+            ov_status = str(ov.get("overMarketStatus") or "").upper()
+            ov_session = str(ov.get("tradingSessionType") or "").upper()
+            mkt_session = str(d.get("marketSessionType") or "")
+            mkt_status = str(d.get("marketStatus") or "").upper()
+
+            use_ov = (
+                ov_p > 0
+                and (
+                    ov_status == "OPEN"
+                    or ov_session == "AFTER_MARKET"
+                    or mkt_session in ("preMarket", "afterMarket")
+                    or mkt_status == "CLOSE"
+                )
+            )
+            if use_ov:
+                nxt_p = ov_p
+                nxt_chg = to_float(ov.get("compareToPreviousClosePrice"), 0.0)
+                nxt_rt = to_float(ov.get("fluctuationsRatio"), 0.0)
+                ov_code = str((ov.get("compareToPreviousPrice") or {}).get("code") or "")
+                if ov_code in ("4", "5"):
+                    if nxt_chg > 0:
+                        nxt_chg = -nxt_chg
+                    if nxt_rt > 0:
+                        nxt_rt = -nxt_rt
+            else:
+                nxt_p = krx_p
+                nxt_chg = krx_chg
+                nxt_rt = krx_rt
+
+            if krx_p > 0:
+                result[sym] = {
+                    "krxPrice": krx_p,
+                    "krxChange": krx_chg,
+                    "krxRatePct": krx_rt,
+                    "nxtPrice": nxt_p if nxt_p > 0 else krx_p,
+                    "nxtChange": nxt_chg if nxt_p > 0 else krx_chg,
+                    "nxtRatePct": nxt_rt if nxt_p > 0 else krx_rt,
+                    "hasNxt": bool(ov_p > 0),
+                }
+    except Exception:
+        with _NAVER_QUOTES_LOCK:
+            return dict(_NAVER_QUOTES_CACHE.get("data") or {})
+
+    if result:
+        with _NAVER_QUOTES_LOCK:
+            merged_cache = dict(_NAVER_QUOTES_CACHE.get("data") or {})
+            merged_cache.update(result)
+            _NAVER_QUOTES_CACHE["ts"] = now
+            _NAVER_QUOTES_CACHE["data"] = merged_cache
+    return result
+
+
+def _calc_krw_item_metrics(it, p, chg, rt) -> dict:
+    qty = to_float(it.get("quantity"), 0.0)
+    purch_amt = to_float(it.get("purchaseAmount"), 0.0)
+    base_mv = to_float(it.get("marketValue"), 0.0)
+    base_cost = to_float(it.get("totalCost"), 0.0)
+    mv = qty * p
+    cost = round(base_cost * (mv / base_mv)) if base_mv > 0 else base_cost
+    mv_after = mv - cost
+    pl = mv - purch_amt
+    pl_after = mv_after - purch_amt
+    ret_pct = (pl / purch_amt * 100.0) if purch_amt > 0 else 0.0
+    ret_after_pct = (pl_after / purch_amt * 100.0) if purch_amt > 0 else 0.0
+    dpl = chg * qty
+    return {
+        "lastPrice": p,
+        "lastPriceKrw": p,
+        "marketValue": mv,
+        "marketValueKrw": mv,
+        "marketValueAfterCost": mv_after,
+        "marketValueAfterCostKrw": mv_after,
+        "profitLoss": pl,
+        "profitLossKrw": pl,
+        "profitLossAfterCost": pl_after,
+        "profitLossAfterCostKrw": pl_after,
+        "returnRatePct": ret_pct,
+        "returnRateAfterCostPct": ret_after_pct,
+        "dailyProfitLoss": dpl,
+        "dailyProfitLossKrw": dpl,
+        "dailyReturnRatePct": rt,
+        "totalCost": cost,
+        "totalCostKrw": cost,
+    }
 
 
 def infer_ria_purchase_date(sym, avg_price):
@@ -1600,7 +1887,7 @@ def merge_same_symbol_items(items_list: list) -> list:
     return merged_result
 
 
-def build_dashboard_data(account_scope="ALL", force_accounts=False):
+def build_dashboard_data(account_scope="ALL", force_accounts=False, use_nxt=True):
     accounts = toss_client.get_accounts(force_refresh=force_accounts)
     if not accounts:
         return {"accounts": [], "error": "연동된 토스증권 계좌가 없습니다."}
@@ -1673,7 +1960,13 @@ def build_dashboard_data(account_scope="ALL", force_accounts=False):
         pl_rate_after_pct = to_float(ipl.get("rateAfterCost")) * 100.0
 
         dpl_val = to_float(idpl.get("amount"))
-        dpl_rate_pct = to_float(idpl.get("rate")) * 100.0
+        # Toss API의 dailyProfitLoss.rate는 (당일손익 / 매수원금) 비율이므로,
+        # 실제 주가 당일 등락률은 (당일손익 / 전일종가 기준 평가금액)으로 산출해야 정확함
+        prev_val_amt = val_amt - dpl_val
+        if prev_val_amt > 0 and abs(dpl_val) > 1e-9:
+            dpl_rate_pct = (dpl_val / prev_val_amt) * 100.0
+        else:
+            dpl_rate_pct = 0.0
 
         comm = to_float(icost.get("commission"))
         tax = to_float(icost.get("tax"))
@@ -1728,6 +2021,96 @@ def build_dashboard_data(account_scope="ALL", force_accounts=False):
     kis_4_items = kis_items_by_acc.get("KIS_4") or []
     kis_all_raw_items = kis_1_items + kis_2_items + kis_3_items + kis_4_items
     kis_all_cash_krw = sum(to_float(v, 0.0) for v in kis_cash_by_acc.values())
+
+    # 모든 계좌(토스 종합, RIA, 한투)의 개별 종목 및 ETF에 대해 최근 거래일 일봉 종가 기준 당일 등락률/손익 정밀 보정
+    all_raw_items = brokerage_items + ria_items + kis_all_raw_items
+    sym_price_hint = {}
+    for it in all_raw_items:
+        s = (it.get("symbol") or "").strip().upper()
+        lp = to_float(it.get("lastPrice"), 0.0)
+        if s and lp > 0:
+            sym_price_hint[s] = lp
+
+    def _fetch_sym_dpl_candles(sym):
+        lp = sym_price_hint.get(sym, 0.0)
+        candles = []
+        try:
+            candles = toss_client.get_daily_candles_extended(sym, pages=1, force_refresh=False)
+            if candles and lp > 0:
+                c0 = to_float(candles[0].get("closePrice"), 0.0)
+                if c0 > 0 and abs(c0 - lp) / lp > 0.001:
+                    with toss_client._candles_lock:
+                        cached_ts = (toss_client._candles_cache.get(sym) or {}).get("ts", 0)
+                    if time.time() - cached_ts > 300:
+                        candles = toss_client.get_daily_candles_extended(sym, pages=1, force_refresh=True)
+        except Exception:
+            pass
+        if not candles:
+            disk_cache_file = BASE_DIR / "candles_cache.json"
+            if disk_cache_file.exists():
+                try:
+                    cached_data = json.loads(disk_cache_file.read_text(encoding="utf-8"))
+                    candles = (cached_data.get(sym) or {}).get("candles", [])
+                except Exception:
+                    pass
+        return sym, candles
+
+    unique_syms = list(dict.fromkeys((it.get("symbol") or "").strip().upper() for it in all_raw_items if (it.get("symbol") or "").strip()))
+    candles_by_sym = {}
+    if unique_syms:
+        with ThreadPoolExecutor(max_workers=4) as c_exec:
+            for sym, c_list in c_exec.map(_fetch_sym_dpl_candles, unique_syms):
+                if c_list:
+                    candles_by_sym[sym] = c_list
+
+    # 동일 심볼 간 이미 유효한 당일 등락률이 있는 경우 공유 맵 구성
+    sym_dpl_fallback = {}
+    for it in all_raw_items:
+        s = (it.get("symbol") or "").strip().upper()
+        r_pct = to_float(it.get("dailyReturnRatePct"), 0.0)
+        q = to_float(it.get("quantity"), 0.0)
+        dpl_amt = to_float(it.get("dailyProfitLoss"), 0.0)
+        if s and abs(r_pct) > 1e-6 and q > 0:
+            sym_dpl_fallback[s] = (r_pct, dpl_amt / q)
+
+    for it in all_raw_items:
+        sym = (it.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        qty = to_float(it.get("quantity"), 0.0)
+        fx_mult = usd_krw_rate if it.get("currency") == "USD" else 1.0
+        last_p = to_float(it.get("lastPrice"), 0.0)
+        candles = candles_by_sym.get(sym) or []
+        applied_candle = False
+        if len(candles) >= 2:
+            c0 = to_float(candles[0].get("closePrice"), 0.0)
+            c1 = to_float(candles[1].get("closePrice"), 0.0)
+            if c0 > 0 and c1 > 0:
+                # 장 마감/휴장일(현재가 == 최근 일봉 종가)이거나 당일 등락률이 0인 경우 공식 일봉 종가(c0 vs c1) 기준으로 일관 산출
+                if abs(to_float(it.get("dailyReturnRatePct"), 0.0)) < 1e-6 or (last_p > 0 and abs(last_p - c0) / c0 < 0.001):
+                    cur_p = last_p if last_p > 0 else c0
+                    dpl_per_share = cur_p - c1
+                    dpl_rate_pct = (dpl_per_share / c1) * 100.0
+                    it["dailyReturnRatePct"] = dpl_rate_pct
+                    it["dailyProfitLoss"] = dpl_per_share * qty
+                    it["dailyProfitLossKrw"] = it["dailyProfitLoss"] * fx_mult
+                    applied_candle = True
+        if not applied_candle and abs(to_float(it.get("dailyReturnRatePct"), 0.0)) < 1e-6 and sym in sym_dpl_fallback:
+            r_pct, dpl_ps = sym_dpl_fallback[sym]
+            it["dailyReturnRatePct"] = r_pct
+            it["dailyProfitLoss"] = dpl_ps * qty
+            it["dailyProfitLossKrw"] = it["dailyProfitLoss"] * fx_mult
+
+    # 국내 종목/ETF에 대해 KRX 정규장 시세와 NXT 대체거래소 시세를 조회하여 선택 모드(use_nxt) 반영
+    naver_quotes = fetch_naver_domestic_quotes(unique_syms, force_refresh=force_accounts)
+    for it in all_raw_items:
+        sym = (it.get("symbol") or "").strip().upper()
+        if it.get("currency") == "KRW" and sym in naver_quotes:
+            nq = naver_quotes[sym]
+            sel_p = nq["nxtPrice"] if use_nxt else nq["krxPrice"]
+            sel_chg = nq["nxtChange"] if use_nxt else nq["krxChange"]
+            sel_rt = nq["nxtRatePct"] if use_nxt else nq["krxRatePct"]
+            it.update(_calc_krw_item_metrics(it, sel_p, sel_chg, sel_rt))
 
     merged_all_items = merge_same_symbol_items(brokerage_items + ria_items + kis_all_raw_items)
     merged_kis_all_items = merge_same_symbol_items(kis_all_raw_items)
@@ -1872,42 +2255,16 @@ def build_dashboard_data(account_scope="ALL", force_accounts=False):
     total_cash_krw = cash_krw + cash_usd_krw
     total_asset_krw = total_mv_krw + total_cash_krw
 
-    # ETF 및 종목 중 당일 등락률/손익이 0이거나 미제공된 경우 (장 마감/야간/휴장일 등)
-    # 최근 2거래일 일봉 종가 캔들(candles[0], candles[1])을 비교하여 최근 거래일 기준 당일 등락률과 평가손익을 일관되게 산출
-    for it in active_items:
-        if abs(to_float(it.get('dailyReturnRatePct'), 0.0)) < 1e-6:
-            sym = (it.get('symbol') or '').strip().upper()
-            if not sym:
-                continue
-            candles = []
-            try:
-                candles = toss_client.get_daily_candles_extended(sym, pages=1)
-            except Exception:
-                pass
-            if not candles:
-                disk_cache_file = BASE_DIR / 'candles_cache.json'
-                if disk_cache_file.exists():
-                    try:
-                        cached_data = json.loads(disk_cache_file.read_text(encoding='utf-8'))
-                        candles = (cached_data.get(sym) or {}).get('candles', [])
-                    except Exception:
-                        pass
-            if candles and len(candles) >= 2:
-                c0 = to_float(candles[0].get('closePrice'), 0.0)
-                c1 = to_float(candles[1].get('closePrice'), 0.0)
-                if c1 > 0 and c0 > 0:
-                    dpl_per_share = c0 - c1
-                    dpl_rate_pct = (dpl_per_share / c1) * 100.0
-                    qty = to_float(it.get('quantity'), 0.0)
-                    fx_mult = usd_krw_rate if it.get('currency') == 'USD' else 1.0
-                    it['dailyReturnRatePct'] = dpl_rate_pct
-                    it['dailyProfitLoss'] = dpl_per_share * qty
-                    it['dailyProfitLossKrw'] = it['dailyProfitLoss'] * fx_mult
-
     for it in active_items:
         it["isOverseasEtf"] = is_domestic_overseas_etf(
             it.get("name", ""), it.get("symbol", ""), it.get("currency", "KRW")
         )
+        sym = (it.get("symbol") or "").strip().upper()
+        if it.get("currency") == "KRW" and sym in naver_quotes:
+            nq = naver_quotes[sym]
+            it["krxMetrics"] = _calc_krw_item_metrics(it, nq["krxPrice"], nq["krxChange"], nq["krxRatePct"])
+            it["nxtMetrics"] = _calc_krw_item_metrics(it, nq["nxtPrice"], nq["nxtChange"], nq["nxtRatePct"])
+            it["hasNxt"] = nq["hasNxt"]
         it["weightByPurchasePct"] = (
             (it["purchaseAmountKrw"] / total_purchase_krw * 100.0) if total_purchase_krw > 0 else 0.0
         )
@@ -1915,8 +2272,72 @@ def build_dashboard_data(account_scope="ALL", force_accounts=False):
             (it["marketValueKrw"] / total_mv_krw * 100.0) if total_mv_krw > 0 else 0.0
         )
 
+    def _build_mode_summary(mode_key: str) -> dict:
+        m_krw_mv = sum(
+            to_float((i.get(mode_key) or i).get("marketValue"), 0.0) for i in krw_items
+        )
+        m_krw_mv_after = sum(
+            to_float((i.get(mode_key) or i).get("marketValueAfterCost"), 0.0) for i in krw_items
+        )
+        m_krw_pl = m_krw_mv - krw_purchase
+        m_krw_pl_after = m_krw_mv_after - krw_purchase
+        m_krw_dpl = sum(
+            to_float((i.get(mode_key) or i).get("dailyProfitLoss"), 0.0) for i in krw_items
+        )
+        m_krw_rate = (m_krw_pl / krw_purchase * 100.0) if krw_purchase > 0 else 0.0
+        m_krw_rate_after = (m_krw_pl_after / krw_purchase * 100.0) if krw_purchase > 0 else 0.0
+
+        m_tot_mv_krw = m_krw_mv + usd_mv_krw
+        m_tot_mv_after_krw = m_krw_mv_after + usd_mv_after_krw
+        m_tot_pl_krw = m_krw_pl + usd_pl_krw
+        m_tot_pl_after_krw = m_krw_pl_after + usd_pl_after_krw
+        m_tot_dpl_krw = m_krw_dpl + usd_dpl_krw
+        m_tot_cost_krw = (m_krw_mv - m_krw_mv_after) + (usd_mv_krw - usd_mv_after_krw)
+        m_tot_ret_pct = (m_tot_pl_krw / total_purchase_krw * 100.0) if total_purchase_krw > 0 else 0.0
+        m_tot_ret_after_pct = (m_tot_pl_after_krw / total_purchase_krw * 100.0) if total_purchase_krw > 0 else 0.0
+        m_daily_rate_pct = (
+            (m_tot_dpl_krw / (m_tot_mv_krw - m_tot_dpl_krw) * 100.0)
+            if (m_tot_mv_krw - m_tot_dpl_krw) > 0
+            else 0.0
+        )
+        return {
+            "totalKrw": {
+                "purchaseAmount": total_purchase_krw,
+                "marketValue": m_tot_mv_krw,
+                "marketValueAfterCost": m_tot_mv_after_krw,
+                "profitLoss": m_tot_pl_krw,
+                "profitLossAfterCost": m_tot_pl_after_krw,
+                "totalCost": m_tot_cost_krw,
+                "returnRatePct": m_tot_ret_pct,
+                "returnRateAfterCostPct": m_tot_ret_after_pct,
+                "sdkReturnRatePct": m_tot_ret_pct if "BROKERAGE" not in selected_set else sdk_rate_pct,
+                "sdkReturnRateAfterCostPct": m_tot_ret_after_pct if "BROKERAGE" not in selected_set else sdk_rate_after_pct,
+                "dailyProfitLoss": m_tot_dpl_krw,
+                "dailyReturnRatePct": m_daily_rate_pct,
+                "cashBuyingPower": total_cash_krw,
+                "totalAsset": m_tot_mv_krw + total_cash_krw,
+            },
+            "krwMarket": {
+                "purchaseAmount": krw_purchase,
+                "marketValue": m_krw_mv,
+                "marketValueAfterCost": m_krw_mv_after,
+                "profitLoss": m_krw_pl,
+                "profitLossAfterCost": m_krw_pl_after,
+                "totalCost": m_krw_mv - m_krw_mv_after,
+                "returnRatePct": m_krw_rate,
+                "returnRateAfterCostPct": m_krw_rate_after,
+                "dailyProfitLoss": m_krw_dpl,
+                "cashBuyingPower": cash_krw,
+            },
+        }
+
     return {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "useNxt": use_nxt,
+        "modeSummaries": {
+            "nxtOn": _build_mode_summary("nxtMetrics"),
+            "nxtOff": _build_mode_summary("krxMetrics"),
+        },
         "accountScope": account_scope,
         "capitalSummary": get_capital_summary(),
         "accounts": accounts,
@@ -2622,7 +3043,8 @@ class AppHandler(SimpleHTTPRequestHandler):
             if path == "/api/dashboard":
                 scope = qval("scope", "ALL")
                 force = self._allow_force_refresh("dashboard", qval("refresh") == "1")
-                data = build_dashboard_data(account_scope=scope, force_accounts=force)
+                use_nxt = qval("nxt", "1") != "0"
+                data = build_dashboard_data(account_scope=scope, force_accounts=force, use_nxt=use_nxt)
                 self._send_json(data)
                 return
 
@@ -2969,6 +3391,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                     return
                 elif action == "delete_transaction":
                     tx_id = (body.get("id") or "").strip()
+                    if tx_id.startswith("auto_"):
+                        skipped = ledger.setdefault("skippedAutoIds", [])
+                        if tx_id not in skipped:
+                            skipped.append(tx_id)
                     ledger["manualTransactions"] = [
                         t for t in ledger.get("manualTransactions", []) if t.get("id") != tx_id
                     ]
@@ -3000,6 +3426,7 @@ def main():
     env = load_env()
     port = int(env.get("PORT", os.environ.get("PORT", 8080)))
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    sync_recurring_capital_transactions()
     threading.Thread(target=toss_client.ensure_universe_loaded, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
     print(f"Toss Invest Portfolio Server running at http://localhost:{port}")
