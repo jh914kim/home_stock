@@ -2174,7 +2174,14 @@
           fetch('/api/capital', { credentials: 'same-origin' })
         ]);
 
-        if (!dashRes.ok) throw new Error('대시보드 데이터를 가져오지 못했습니다.');
+        if (!dashRes.ok) {
+          let errMsg = `대시보드 데이터를 가져오지 못했습니다. (HTTP ${dashRes.status})`;
+          try {
+            const errBody = await dashRes.json();
+            if (errBody && errBody.error) errMsg = errBody.error;
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
         state.dashboard = await dashRes.json();
         applyNxtModeToState();
 

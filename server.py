@@ -48,7 +48,9 @@ _AUTH_VERIFIED_TOKENS = {}  # env_mtime -> set of hmac digests
 _POST_UNLOCK_WARMUP_DONE = False
 _DASHBOARD_CACHE_LOCK = threading.Lock()
 _DASHBOARD_CACHE = {}  # (scope, use_nxt) -> (ts, data)
+_HISTORY_CACHE = {}  # (scope, pages) -> (ts, data)
 DASHBOARD_CACHE_TTL_SEC = 25.0
+HISTORY_CACHE_TTL_SEC = 300.0
 PBKDF2_ITERATIONS = 200_000
 
 
@@ -61,6 +63,7 @@ def _atomic_write_text(path: Path, content: str):
 def invalidate_dashboard_cache():
     with _DASHBOARD_CACHE_LOCK:
         _DASHBOARD_CACHE.clear()
+        _HISTORY_CACHE.clear()
 
 
 def _trigger_post_unlock_warmup():
@@ -816,9 +819,9 @@ class TossApiClient:
                         "candles": all_candles,
                     }
                 try:
-                    disk_cache_file.write_text(
+                    _atomic_write_text(
+                        disk_cache_file,
                         json.dumps(self._candles_cache, ensure_ascii=False),
-                        encoding="utf-8",
                     )
                 except Exception:
                     pass
@@ -2556,7 +2559,14 @@ def _prepare_order_reconstructed_account(held_items: list, filled_orders_desc: l
 
 
 def build_returns_history(account_scope="ALL", pages=4, force_refresh=False):
-    dash = build_dashboard_data(account_scope="ALL", force_accounts=force_refresh)
+    dash = None
+    if not force_refresh:
+        with _DASHBOARD_CACHE_LOCK:
+            cached_dash = _DASHBOARD_CACHE.get(("ALL", True)) or _DASHBOARD_CACHE.get(("ALL", False))
+            if cached_dash and (time.time() - cached_dash[0] < DASHBOARD_CACHE_TTL_SEC):
+                dash = cached_dash[1]
+    if dash is None:
+        dash = build_dashboard_data(account_scope="ALL", force_accounts=force_refresh)
     brok_held_items = dash.get("brokerageItems") or []
     ria_held_items = (dash.get("riaConfig") or {}).get("items") or []
     kis_items_by_acc = dash.get("kisItemsByAcc") or {}
@@ -3113,7 +3123,17 @@ class AppHandler(SimpleHTTPRequestHandler):
                 scope = qval("scope", "ALL")
                 pages = min(max(int(qval("pages", "4")), 1), 10)
                 force = self._allow_force_refresh("history", qval("refresh") == "1")
+                h_key = (scope, pages)
+                if not force:
+                    with _DASHBOARD_CACHE_LOCK:
+                        h_cached = _HISTORY_CACHE.get(h_key)
+                        if h_cached and (time.time() - h_cached[0] < HISTORY_CACHE_TTL_SEC):
+                            self._send_json(h_cached[1])
+                            return
                 data = build_returns_history(account_scope=scope, pages=pages, force_refresh=force)
+                if not data.get("error"):
+                    with _DASHBOARD_CACHE_LOCK:
+                        _HISTORY_CACHE[h_key] = (time.time(), data)
                 self._send_json(data)
                 return
 
