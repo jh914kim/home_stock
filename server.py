@@ -487,6 +487,82 @@ def _classify_div_frequency(months):
     return f"연 {n}회"
 
 
+KR_ETF_MONTHLY_HINTS = {
+    "0192S0",  # SOL 코스피200채권혼합50 (월배당)
+}
+
+
+def _fetch_naver_kr_dividend_fallback(symbol: str) -> dict:
+    """Yahoo Finance에 분배금 이력이 누락된 국내 주식/ETF(신상·알파벳코드·채권혼합 등)용 네이버 금융 실시간 보완."""
+    sym = str(symbol or "").strip().upper()
+    url = f"https://m.stock.naver.com/api/stock/{urllib.parse.quote(sym)}/integration"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        stock_type = (data.get("stockEndType") or "").lower()
+        stock_name = data.get("stockName") or ""
+        etf_ind = data.get("etfKeyIndicator") or {}
+
+        # 1) ETF: etfKeyIndicator.dividendYieldTtm + nav 활용
+        if stock_type == "etf" and etf_ind:
+            yt = to_float(etf_ind.get("dividendYieldTtm"), 0.0)
+            nav = to_float(str(etf_ind.get("nav") or "0").replace(",", ""), 0.0)
+            if yt > 0 and nav > 0:
+                annual_per_share = round(nav * yt / 100.0)
+                is_monthly = (sym in KR_ETF_MONTHLY_HINTS) or ("월배당" in stock_name) or ("월분배" in stock_name)
+                months = list(range(1, 13)) if is_monthly else [1, 4, 7, 10]
+                return {
+                    "symbol": sym,
+                    "yahooSymbol": f"NAVER:{sym}",
+                    "mode": "PER_SHARE",
+                    "value": annual_per_share,
+                    "annualPerShare": annual_per_share,
+                    "months": months,
+                    "monthlyAmounts": {},
+                    "payoutCount": len(months),
+                    "frequencyLabel": _classify_div_frequency(months),
+                    "source": "NAVER_AUTO",
+                    "verified": True,
+                    "cacheVersion": 2,
+                    "ts": time.time(),
+                }
+
+        # 2) 일반 국내 주식: totalInfos의 주당배당금 / 배당수익률 확인
+        div_amt = 0.0
+        for ti in data.get("totalInfos") or []:
+            code = ti.get("code") or ""
+            val_str = str(ti.get("value") or "").replace(",", "").replace("원", "").replace("%", "").strip()
+            if code in ("dividend", "dividendPerShare"):
+                div_amt = to_float(val_str, 0.0)
+        if div_amt > 0:
+            months = [4]
+            return {
+                "symbol": sym,
+                "yahooSymbol": f"NAVER:{sym}",
+                "mode": "PER_SHARE",
+                "value": round(div_amt),
+                "annualPerShare": round(div_amt),
+                "months": months,
+                "monthlyAmounts": {},
+                "payoutCount": 1,
+                "frequencyLabel": "연배당",
+                "source": "NAVER_AUTO",
+                "verified": True,
+                "cacheVersion": 2,
+                "ts": time.time(),
+            }
+    except Exception:
+        pass
+    return None
+
+
 def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
     sym = str(symbol or "").strip().upper()
     is_kr = (currency == "KRW") or is_kr_symbol(sym)
@@ -533,20 +609,24 @@ def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
                     monthly_map[str(m)] = round(monthly_map.get(str(m), 0.0) + amt, 6)
                     total_amt += amt
                 months = sorted(int(k) for k in monthly_map.keys())
-                return {
-                    "symbol": sym,
-                    "yahooSymbol": y_sym,
-                    "mode": "PER_SHARE",
-                    "value": round(total_amt, 4),
-                    "annualPerShare": round(total_amt, 4),
-                    "months": months,
-                    "monthlyAmounts": monthly_map,
-                    "payoutCount": len(divs),
-                    "frequencyLabel": _classify_div_frequency(months),
-                    "source": "YAHOO_AUTO",
-                    "verified": True,
-                    "ts": time.time(),
-                }
+                if total_amt > 0:
+                    return {
+                        "symbol": sym,
+                        "yahooSymbol": y_sym,
+                        "mode": "PER_SHARE",
+                        "value": round(total_amt, 4),
+                        "annualPerShare": round(total_amt, 4),
+                        "months": months,
+                        "monthlyAmounts": monthly_map,
+                        "payoutCount": len(divs),
+                        "frequencyLabel": _classify_div_frequency(months),
+                        "source": "YAHOO_AUTO",
+                        "verified": True,
+                        "cacheVersion": 2,
+                        "ts": time.time(),
+                    }
+                # Yahoo returned 0 dividends -> break to try Naver fallback if KR
+                break
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     break  # wrong suffix (.KS vs .KQ), try next candidate immediately
@@ -560,6 +640,12 @@ def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
                     continue
                 break
 
+    # 국내 종목/ETF인데 Yahoo에서 배당이 0이거나 누락된 경우 네이버 금융 실시간 API로 2차 보완
+    if is_kr:
+        naver_res = _fetch_naver_kr_dividend_fallback(sym)
+        if naver_res:
+            return naver_res
+
     return {
         "symbol": sym,
         "yahooSymbol": "",
@@ -572,6 +658,7 @@ def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
         "frequencyLabel": "무배당" if got_valid_response else "조회 실패",
         "source": "YAHOO_AUTO",
         "verified": got_valid_response,
+        "cacheVersion": 2,
         "ts": time.time(),
     }
 
@@ -602,6 +689,7 @@ def fetch_auto_dividends(symbol_currency_pairs, force_refresh=False):
             force_refresh
             or not entry
             or not entry.get("verified")
+            or entry.get("cacheVersion", 1) < 2
             or (now - to_float(entry.get("ts"), 0.0) > DIVIDEND_CACHE_TTL_SEC)
         )
         if is_stale:
