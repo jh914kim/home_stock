@@ -13,7 +13,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23192338'/%3E%3Cstop offset='100%25' stop-color='%232b7bf4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='40' height='40' rx='10' fill='url(%23g)'/%3E%3Cpath d='M6.5 29 C11 24 13.5 18 16.5 18 C18.5 18 19.5 23 22 23 C24 23 26 19 29 14' stroke='%23ffffff' stroke-width='3.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpolygon points='35,7 25.5,11.5 31.5,17.5' fill='%23f04452'/%3E%3C/svg%3E" />
   <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
   <script src="/chart.umd.min.js" onerror="this.onerror=null;this.src='https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js';"></script>
-  <link rel="stylesheet" href="/styles.css?v=20261230_02" />
+  <link rel="stylesheet" href="/styles.css?v=20261230_03" />
   <script>
     (function () {
       try {
@@ -121,6 +121,7 @@
       <button class="main-tab active" data-tab="portfolio">투자 대시보드</button>
       <button class="main-tab" data-tab="history">구간별 수익률</button>
       <button class="main-tab" data-tab="capital">순수 투자금 관리</button>
+      <button class="main-tab" data-tab="dividends">배당 캘린더</button>
       <button class="main-tab" data-tab="ria">RIA 종목 관리 <span class="tab-badge" id="riaTabBadge">0</span></button>
       <button class="main-tab" data-tab="orders">주문·체결 내역</button>
     </div>
@@ -703,6 +704,82 @@
       </div>
     </section>
 
+    <!-- 탭: 예상 배당금 & 월별 현금흐름 캘린더 -->
+    <section id="tab-dividends" class="tab-panel">
+      <div class="card">
+        <div class="holdings-header">
+          <div>
+            <span class="badge-pill">절세 계좌(연금·IRP·ISA) 비과세 0% 자동 반영</span>
+            <h3 class="card-title">예상 배당금 &amp; 월별 현금흐름 캘린더</h3>
+            <p class="card-desc">
+              현재 보유 수량과 계좌별 세율(일반 국내 15.4% · 미국 15% · 절세계좌 0%)을 기준으로 연간 및 월별 예상 배당금을 자동 계산합니다.
+            </p>
+          </div>
+          <div class="mini-tabs" id="dividendTaxModeTabs">
+            <button class="mini-tab active" data-div-tax="after">세후 실수령</button>
+            <button class="mini-tab" data-div-tax="before">세전</button>
+          </div>
+        </div>
+
+        <div class="capital-kpi-grid" style="margin-bottom: 20px;">
+          <div class="cap-kpi-box primary-box">
+            <div class="cap-kpi-label">연간 예상 실수령 (세후)</div>
+            <div class="cap-kpi-val" id="divAnnualAfterKrw">-</div>
+            <div class="cap-kpi-sub" id="divAnnualBeforeSub">세전 -</div>
+          </div>
+          <div class="cap-kpi-box">
+            <div class="cap-kpi-label">월평균 실수령 배당금</div>
+            <div class="cap-kpi-val" id="divMonthlyAvgKrw">-</div>
+            <div class="cap-kpi-sub" id="divPeakMonthSub">최고 배당월 -</div>
+          </div>
+          <div class="cap-kpi-box">
+            <div class="cap-kpi-label">포트폴리오 평균 배당률</div>
+            <div class="cap-kpi-val" id="divAvgYieldPct">-</div>
+            <div class="cap-kpi-sub" id="divTaxSavedSub">절세계좌 절세효과 -</div>
+          </div>
+          <div class="cap-kpi-box">
+            <div class="cap-kpi-label">배당 지급 종목 수</div>
+            <div class="cap-kpi-val" id="divPayingCount">-</div>
+            <div class="cap-kpi-sub">아래 표에서 종목별 배당률 직접 수정 가능</div>
+          </div>
+        </div>
+
+        <div style="height: 290px; position: relative;">
+          <canvas id="dividendMonthlyChart"></canvas>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 20px;">
+        <div class="holdings-header">
+          <div>
+            <h4 class="card-sub-title" style="margin:0;">종목별 예상 배당금 및 배당률 설정</h4>
+            <p class="card-desc" style="margin-top:4px;">
+              주요 종목은 기본 추정치가 자동 적용되어 있으며, 배당 방식·배당률(또는 주당 배당금)·지급 주기를 수정 후 <strong>저장</strong>하면 즉시 캘린더에 반영됩니다.
+            </p>
+          </div>
+        </div>
+        <div class="table-responsive" style="margin-top: 12px;">
+          <table class="holdings-table">
+            <thead>
+              <tr>
+                <th>종목 (계좌)</th>
+                <th class="text-right">보유 수량</th>
+                <th>계좌 과세</th>
+                <th>배당 기준 / 수치</th>
+                <th>지급 주기 (월)</th>
+                <th class="text-right">연간 세전</th>
+                <th class="text-right">연간 세후</th>
+                <th class="text-right">저장</th>
+              </tr>
+            </thead>
+            <tbody id="dividendTableBody">
+              <tr><td colspan="8" class="empty-cell">보유 종목 데이터를 불러오는 중입니다...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <!-- 탭 3: RIA 계좌 종목 등록·관리 (토스 실시간 시세 연동) -->
     <section id="tab-ria" class="tab-panel">
       <!-- 현재 RIA 실시간 보유 잔고 (자동 합산) -->
@@ -729,11 +806,12 @@
                 <th class="text-right">매입 총액</th>
                 <th class="text-right">실시간 평가금액</th>
                 <th class="text-right">평가손익 / 수익률</th>
+                <th class="text-right">빠른 입력</th>
               </tr>
             </thead>
             <tbody id="riaManageTableBody">
               <tr>
-                <td colspan="8" class="empty-cell">등록된 RIA 보유 종목이 없습니다.</td>
+                <td colspan="9" class="empty-cell">등록된 RIA 보유 종목이 없습니다.</td>
               </tr>
             </tbody>
           </table>
@@ -759,8 +837,12 @@
         </div>
 
         <!-- RIA 매수 내역 추가 / 수정 폼 -->
-        <div class="ria-form-box">
+        <div class="ria-form-box" id="riaBuyFormBox">
           <h4 id="riaBuyFormTitle">+ RIA 매수 내역 추가 / 수정</h4>
+          <div class="ria-quick-bar">
+            <span class="ria-quick-label">보유 종목 빠른 선택:</span>
+            <div id="riaBuyQuickChips" class="ria-quick-chips"></div>
+          </div>
           <input type="hidden" id="riaBuyIdInput" />
           <div class="ria-form-grid">
             <div class="form-field search-autocomplete-wrap">
@@ -858,8 +940,13 @@
           <div class="order-stat"><span>최종 실현 수익</span><strong id="riaSaleProfitStat">-</strong></div>
         </div>
 
-        <div class="ria-form-box">
-          <h4>+ RIA 매도 내역 추가 / 수정</h4>
+        <div class="ria-form-box" id="riaSaleFormBox">
+          <h4 id="riaSaleFormTitle">+ RIA 매도 내역 추가 / 수정</h4>
+          <div class="ria-quick-bar">
+            <span class="ria-quick-label">보유 종목 빠른 선택 (클릭 시 수량·원금·판매금액 자동계산):</span>
+            <div id="riaSaleQuickChips" class="ria-quick-chips"></div>
+          </div>
+          <div id="riaSaleSelectedInfo" class="ria-selected-info hidden"></div>
           <input type="hidden" id="riaSaleIdInput" />
           <div class="ria-form-grid">
             <div class="form-field">
@@ -884,6 +971,11 @@
             <div class="form-field">
               <label>매도 수량 (주)</label>
               <input type="number" step="any" id="riaSaleQtyInput" placeholder="예: 4" />
+              <div class="ria-qty-quick-btns" id="riaSaleQtyQuickBtns">
+                <button type="button" class="btn-qty-pct" data-sale-pct="0.25">25%</button>
+                <button type="button" class="btn-qty-pct" data-sale-pct="0.5">50%</button>
+                <button type="button" class="btn-qty-pct" data-sale-pct="1">전량</button>
+              </div>
             </div>
             <div class="form-field">
               <label>총 판매금액 (원)</label>
@@ -1057,7 +1149,7 @@
     </div>
   </div>
 
-  <script src="/app.js?v=20261230_01"></script>
+  <script src="/app.js?v=20261230_03"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {

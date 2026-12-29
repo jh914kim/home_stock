@@ -1885,3 +1885,175 @@ body {
   font-size: 10px;
   opacity: 0.85;
 }
+
+/* RIA 보유 종목 빠른 선택 칩 & 수량 비율 버튼 */
+.ria-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 12px 0;
+  padding: 10px 12px;
+  background: #f8faff;
+  border: 1px solid #e5edff;
+  border-radius: 10px;
+}
+.ria-quick-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+.ria-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ria-quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid #dbe4ff;
+  background: #ffffff;
+  color: var(--text-main);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.ria-quick-chip:hover {
+  border-color: #3182f6;
+  background: #edf5ff;
+  color: #1b64da;
+}
+.ria-quick-chip.active {
+  border-color: #3182f6;
+  background: #3182f6;
+  color: #ffffff;
+}
+.ria-quick-chip .chip-qty {
+  font-size: 11px;
+  opacity: 0.78;
+}
+.ria-quick-chip.is-brok {
+  border-color: #e9ecef;
+  background: #f8f9fa;
+}
+.ria-selected-info {
+  margin: 0 0 12px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #edf2ff;
+  color: #364fc7;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.ria-qty-quick-btns {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+.btn-qty-pct {
+  flex: 1;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+  color: var(--text-sub);
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.btn-qty-pct:hover {
+  border-color: #3182f6;
+  color: #3182f6;
+  background: #edf5ff;
+}
+.ria-row-actions {
+  display: inline-flex;
+  gap: 4px;
+  white-space: nowrap;
+}
+.btn-ria-row-buy,
+.btn-ria-row-sell {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: all 0.12s;
+}
+.btn-ria-row-buy {
+  background: #fff0f1;
+  color: #e03131;
+  border-color: #ffd6d9;
+}
+.btn-ria-row-buy:hover {
+  background: #ffe3e6;
+}
+.btn-ria-row-sell {
+  background: #edf5ff;
+  color: #1b64da;
+  border-color: #cce4ff;
+}
+.btn-ria-row-sell:hover {
+  background: #d8ebff;
+}
+
+/* 배당 캘린더 탭 스타일 */
+.div-tax-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  background: #fff4e6;
+  color: #d9480f;
+}
+.div-tax-badge.exempt {
+  background: #ebfbee;
+  color: #2b8a3e;
+}
+.div-edit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.div-inline-select {
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  background: #ffffff;
+  color: var(--text-main);
+}
+.div-inline-input {
+  width: 76px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.btn-div-save {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid #3182f6;
+  background: #edf5ff;
+  color: #1b64da;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+.btn-div-save:hover {
+  background: #3182f6;
+  color: #ffffff;
+}

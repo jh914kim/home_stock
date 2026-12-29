@@ -31,6 +31,8 @@ const state = {
   ordersLoaded: false,
   rawOrders: [],
   capital: null,
+  dividendConfig: null,
+  dividendTaxMode: "after",
 };
 
 function isItemOverseasClassified(item) {
@@ -46,6 +48,7 @@ let portfolioWeightChartInstance = null;
 let stockCandleChartInstance = null;
 let historyReturnChartInstance = null;
 let historyDeltaChartInstance = null;
+let dividendMonthlyChartInstance = null;
 let searchDebounceTimer = null;
 let resizeTimer = null;
 let dashboardReqSeq = 0;
@@ -160,6 +163,8 @@ async function fetchDashboard(forceRefresh = false) {
       await fetchOrdersTab();
     } else if (document.getElementById("tab-capital").classList.contains("active")) {
       renderCapitalTab();
+    } else if (document.getElementById("tab-dividends")?.classList.contains("active")) {
+      renderDividendsTab();
     }
 
     if (forceRefresh && mySeq === dashboardReqSeq) {
@@ -1708,19 +1713,190 @@ function renderRiaPurchasesTable() {
   });
 }
 
+let riaSelectedSaleHolding = null;
+
+function _nowDateTimeStr() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function prefillRiaBuyFromHolding(item, scrollToForm = true) {
+  if (!item) return;
+  document.getElementById("riaBuyIdInput").value = "";
+  const titleEl = document.getElementById("riaBuyFormTitle");
+  if (titleEl) titleEl.textContent = `+ RIA 매수 내역 추가 (${item.name})`;
+  document.getElementById("cancelRiaBuyBtn")?.classList.add("hidden");
+  document.getElementById("riaBuySearchInput").value = item.name || "";
+  document.getElementById("riaBuySymbolInput").value = item.symbol || "";
+  document.getElementById("riaBuyNameInput").value = item.name || "";
+  document.getElementById("riaBuyCurrencySelect").value = item.currency || "KRW";
+  if (!document.getElementById("riaBuyDateInput").value.trim()) {
+    document.getElementById("riaBuyDateInput").value = _nowDateTimeStr();
+  }
+  const priceVal = item.lastPrice || item.averagePurchasePrice || 0;
+  document.getElementById("riaBuyPriceInput").value =
+    item.currency === "USD" ? Number(priceVal.toFixed(2)) : Math.round(priceVal);
+  const qtyInput = document.getElementById("riaBuyQtyInput");
+  if (qtyInput && qtyInput.value) {
+    const amt = Number(qtyInput.value) * Number(document.getElementById("riaBuyPriceInput").value || 0);
+    document.getElementById("riaBuyAmountInput").value =
+      item.currency === "USD" ? Number(amt.toFixed(2)) : Math.round(amt);
+  } else {
+    document.getElementById("riaBuyAmountInput").value = "";
+  }
+  if (scrollToForm) {
+    document.getElementById("riaBuyFormBox")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => qtyInput?.focus(), 250);
+  }
+}
+
+function updateRiaSaleAutoAmounts() {
+  if (!riaSelectedSaleHolding) return;
+  const item = riaSelectedSaleHolding;
+  const qty = Number(document.getElementById("riaSaleQtyInput").value || 0);
+  if (qty <= 0) return;
+
+  const fx = state.dashboard?.exchangeRate?.rate || 1350;
+  const avgP = Number(item.averagePurchasePrice || 0);
+  const lastP = Number(item.lastPrice || avgP || 0);
+  const isUsd = item.currency === "USD";
+
+  if (isUsd) {
+    const sellUsd = Number((lastP * qty).toFixed(2));
+    const buyUsd = Number((avgP * qty).toFixed(2));
+    document.getElementById("riaSaleSellUsdInput").value = sellUsd;
+    document.getElementById("riaSaleBuyUsdInput").value = buyUsd;
+    document.getElementById("riaSaleSellKrwInput").value = Math.round(sellUsd * fx);
+    document.getElementById("riaSaleBuyKrwInput").value = Math.round(buyUsd * fx);
+  } else {
+    document.getElementById("riaSaleSellKrwInput").value = Math.round(lastP * qty);
+    document.getElementById("riaSaleBuyKrwInput").value = Math.round(avgP * qty);
+    document.getElementById("riaSaleSellUsdInput").value = "";
+    document.getElementById("riaSaleBuyUsdInput").value = "";
+  }
+}
+
+function prefillRiaSaleFromHolding(item, scrollToForm = true) {
+  if (!item) return;
+  riaSelectedSaleHolding = item;
+  document.getElementById("riaSaleIdInput").value = "";
+  document.getElementById("riaSaleSymbolInput").value = item.symbol || "";
+  document.getElementById("riaSaleNameInput").value = item.name || "";
+  document.getElementById("riaSaleCurrencySelect").value = item.currency || "KRW";
+  document.getElementById("riaSaleDateInput").value = _nowDateTimeStr();
+  const heldQty = Number(item.quantity || 0);
+  document.getElementById("riaSaleQtyInput").value = heldQty > 0 ? Number(heldQty.toFixed(6)) : "";
+
+  const infoEl = document.getElementById("riaSaleSelectedInfo");
+  if (infoEl) {
+    const srcLabel = item._source === "RIA" ? "RIA 보유" : "토스 종합 보유";
+    infoEl.textContent = `${srcLabel}: ${item.name} (${item.symbol}) · 보유 ${fmtQty(heldQty)} · 평단 ${fmtCurr(
+      item.averagePurchasePrice,
+      item.currency
+    )} · 현재가 ${fmtCurr(item.lastPrice, item.currency)} (수량 변경 시 원금·판매금액 자동계산)`;
+    infoEl.classList.remove("hidden");
+  }
+
+  updateRiaSaleAutoAmounts();
+
+  document.querySelectorAll("#riaSaleQuickChips .ria-quick-chip").forEach((c) => {
+    c.classList.toggle(
+      "active",
+      c.getAttribute("data-sym") === item.symbol && c.getAttribute("data-src") === (item._source || "RIA")
+    );
+  });
+
+  if (scrollToForm) {
+    document.getElementById("riaSaleFormBox")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => document.getElementById("riaSaleQtyInput")?.focus(), 250);
+  }
+}
+
+function renderRiaQuickSelectors() {
+  const riaItems = (state.dashboard?.riaConfig?.items || []).map((it) => ({
+    ...it,
+    _source: "RIA",
+  }));
+  const brokItems = (state.dashboard?.brokerageItems || []).map((it) => ({
+    ...it,
+    _source: "BROKERAGE",
+  }));
+
+  // 1) 매수 폼용 빠른 선택 칩 (RIA 보유 우선 + 기타 보유 종목 중복 제거)
+  const buyWrap = document.getElementById("riaBuyQuickChips");
+  if (buyWrap) {
+    const seen = new Set();
+    const buyPool = [];
+    for (const it of [...riaItems, ...brokItems]) {
+      if (!it.symbol || seen.has(it.symbol)) continue;
+      seen.add(it.symbol);
+      buyPool.push(it);
+    }
+    if (buyPool.length === 0) {
+      buyWrap.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">보유 종목이 없습니다.</span>`;
+    } else {
+      buyWrap.innerHTML = buyPool
+        .map(
+          (it, idx) => `
+          <button type="button" class="ria-quick-chip ${it._source !== "RIA" ? "is-brok" : ""}" data-buy-idx="${idx}">
+            <span>${it.name}</span>
+            <span class="chip-qty">${it._source === "RIA" ? `RIA ${fmtQty(it.quantity)}` : `종합`}</span>
+          </button>`
+        )
+        .join("");
+      buyWrap.querySelectorAll(".ria-quick-chip").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = buyPool[Number(btn.getAttribute("data-buy-idx"))];
+          buyWrap.querySelectorAll(".ria-quick-chip").forEach((c) => c.classList.remove("active"));
+          btn.classList.add("active");
+          prefillRiaBuyFromHolding(item, false);
+          document.getElementById("riaBuyQtyInput")?.focus();
+        });
+      });
+    }
+  }
+
+  // 2) 매도 폼용 빠른 선택 칩 (RIA 보유 + 토스 종합 이관매도용)
+  const saleWrap = document.getElementById("riaSaleQuickChips");
+  if (saleWrap) {
+    const salePool = [...riaItems, ...brokItems];
+    if (salePool.length === 0) {
+      saleWrap.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">보유 종목이 없습니다.</span>`;
+    } else {
+      saleWrap.innerHTML = salePool
+        .map(
+          (it, idx) => `
+          <button type="button" class="ria-quick-chip ${it._source !== "RIA" ? "is-brok" : ""}" data-sale-idx="${idx}" data-sym="${it.symbol}" data-src="${it._source}">
+            <span>${it.name}</span>
+            <span class="chip-qty">${it._source === "RIA" ? "RIA" : "종합"} ${fmtQty(it.quantity)}</span>
+          </button>`
+        )
+        .join("");
+      saleWrap.querySelectorAll(".ria-quick-chip").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = salePool[Number(btn.getAttribute("data-sale-idx"))];
+          prefillRiaSaleFromHolding(item, false);
+        });
+      });
+    }
+  }
+}
+
 // RIA 관리 탭 테이블 렌더링
 function renderRiaManageTable() {
   const riaItems = state.dashboard?.riaConfig?.items || [];
   const tbody = document.getElementById("riaManageTableBody");
+  renderRiaQuickSelectors();
   if (!tbody) return;
 
   if (riaItems.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">등록된 RIA 보유 종목이 없습니다.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">등록된 RIA 보유 종목이 없습니다.</td></tr>`;
     return;
   }
 
   tbody.innerHTML = riaItems
-    .map((it) => {
+    .map((it, idx) => {
       let lotBadge = `<span class="acct-tag ria">${it.purchaseDate || "자동"}</span>`;
       if (it.lots && it.lots.length > 1) {
         const lotSummary = it.lots.map(l => `${l.date?.slice(5)}: ${l.quantity}주`).join(", ");
@@ -1754,10 +1930,29 @@ function renderRiaManageTable() {
         it.returnRatePct
       )}</span>
           </td>
+          <td class="text-right">
+            <div class="ria-row-actions">
+              <button type="button" class="btn-ria-row-buy" data-ria-row-buy="${idx}">+매수</button>
+              <button type="button" class="btn-ria-row-sell" data-ria-row-sell="${idx}">-매도</button>
+            </div>
+          </td>
         </tr>
       `;
     })
     .join("");
+
+  tbody.querySelectorAll("[data-ria-row-buy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const it = riaItems[Number(btn.getAttribute("data-ria-row-buy"))];
+      if (it) prefillRiaBuyFromHolding({ ...it, _source: "RIA" }, true);
+    });
+  });
+  tbody.querySelectorAll("[data-ria-row-sell]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const it = riaItems[Number(btn.getAttribute("data-ria-row-sell"))];
+      if (it) prefillRiaSaleFromHolding({ ...it, _source: "RIA" }, true);
+    });
+  });
 }
 
 function renderRiaSalesTable() {
@@ -2152,10 +2347,344 @@ function resizeAllCharts() {
     stockCandleChartInstance,
     historyReturnChartInstance,
     historyDeltaChartInstance,
+    dividendMonthlyChartInstance,
   ].forEach((inst) => {
     if (inst) {
       inst.resize();
     }
+  });
+}
+
+// ==========================================
+// 예상 배당금 & 월별 현금흐름 캘린더 로직
+// ==========================================
+const DIV_MONTH_PATTERNS = {
+  NONE: [],
+  MONTHLY: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+  Q14710: [1, 4, 7, 10],
+  Q25811: [2, 5, 8, 11],
+  Q36912: [3, 6, 9, 12],
+  Q45811: [4, 5, 8, 11],
+  SEMI_17: [1, 7],
+  SEMI_410: [4, 10],
+  ANNUAL_4: [4],
+};
+
+function _monthsToPatternKey(months) {
+  const sorted = [...(months || [])].map(Number).sort((a, b) => a - b);
+  const key = sorted.join(",");
+  for (const [pk, arr] of Object.entries(DIV_MONTH_PATTERNS)) {
+    if (arr.join(",") === key) return pk;
+  }
+  return sorted.length === 0 ? "NONE" : "CUSTOM";
+}
+
+function _isTaxExemptAccount(accountTag) {
+  const tag = String(accountTag || "").toUpperCase();
+  return tag === "KIS_1" || tag === "KIS_2" || tag === "KIS_3";
+}
+
+function _getEffectiveDivRule(symbol) {
+  const cfg = state.dividendConfig || { presets: {}, symbols: {} };
+  const sym = String(symbol || "").toUpperCase();
+  if (cfg.symbols && cfg.symbols[sym]) return { ...cfg.symbols[sym], _isCustom: true };
+  if (cfg.presets && cfg.presets[sym]) return { ...cfg.presets[sym], _isCustom: false };
+  return { mode: "YIELD_PCT", value: 0, months: [], note: "", _isCustom: false };
+}
+
+async function fetchDividendConfig() {
+  try {
+    const res = await fetch("/api/dividends?_t=" + Date.now());
+    if (res.ok) {
+      state.dividendConfig = await res.json();
+    }
+  } catch (err) {
+    console.error("배당 설정 조회 실패:", err);
+  }
+  renderDividendsTab();
+}
+
+function renderDividendsTab() {
+  const tbody = document.getElementById("dividendTableBody");
+  if (!tbody) return;
+  const d = state.dashboard;
+  if (!d) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">대시보드 데이터를 먼저 불러오는 중입니다...</td></tr>`;
+    return;
+  }
+
+  const fx = d.exchangeRate?.rate || 1350;
+  const showAfter = state.dividendTaxMode !== "before";
+
+  // 계좌별 개별 보유 항목 수집 (절세 계좌 vs 일반 과세 계좌 세율 정확 반영!)
+  const holdings = [];
+  for (const it of d.brokerageItems || []) {
+    holdings.push({ ...it, _accTag: "BROKERAGE", _accLabel: "토스 종합" });
+  }
+  for (const it of d.riaConfig?.items || []) {
+    holdings.push({ ...it, _accTag: "RIA", _accLabel: "토스 RIA" });
+  }
+  const kisAccLabelMap = {};
+  for (const a of d.kisAccounts || []) {
+    kisAccLabelMap[a.id] = a.label || a.id;
+  }
+  for (const [kId, arr] of Object.entries(d.kisItemsByAcc || {})) {
+    for (const it of arr || []) {
+      holdings.push({
+        ...it,
+        _accTag: kId,
+        _accLabel: it.accountLabel || kisAccLabelMap[kId] || kId,
+      });
+    }
+  }
+
+  let totalMvKrw = 0;
+  let totalBeforeKrw = 0;
+  let totalAfterKrw = 0;
+  let totalTaxSavedKrw = 0;
+  const payingSyms = new Set();
+
+  // 월별 합계 및 종목별 상세 (1..12)
+  const monthlyTotals = Array(12).fill(0);
+  const monthlyDetails = Array.from({ length: 12 }, () => ({}));
+
+  const rows = holdings.map((it) => {
+    const rule = _getEffectiveDivRule(it.symbol);
+    const isUsd = it.currency === "USD";
+    const qty = Number(it.quantity || 0);
+    const lastPrice = Number(it.lastPrice || it.averagePurchasePrice || 0);
+    const mvKrw = Number(
+      it.marketValueKrw !== undefined
+        ? it.marketValueKrw
+        : qty * lastPrice * (isUsd ? fx : 1)
+    );
+    totalMvKrw += mvKrw;
+
+    let annualBeforeKrw = 0;
+    if (rule.mode === "PER_SHARE") {
+      annualBeforeKrw = qty * Number(rule.value || 0) * (isUsd ? fx : 1);
+    } else {
+      annualBeforeKrw = mvKrw * (Number(rule.value || 0) / 100);
+    }
+
+    const isExempt = _isTaxExemptAccount(it._accTag);
+    const normalTaxRate = isUsd ? 0.15 : 0.154;
+    const taxRate = isExempt ? 0.0 : normalTaxRate;
+    const annualAfterKrw = annualBeforeKrw * (1 - taxRate);
+
+    if (isExempt && annualBeforeKrw > 0) {
+      totalTaxSavedKrw += annualBeforeKrw * normalTaxRate;
+    }
+
+    totalBeforeKrw += annualBeforeKrw;
+    totalAfterKrw += annualAfterKrw;
+
+    const months = (rule.months || []).filter((m) => m >= 1 && m <= 12);
+    if (annualBeforeKrw > 0 && months.length > 0) {
+      payingSyms.add(it.symbol);
+      const amtForChart = showAfter ? annualAfterKrw : annualBeforeKrw;
+      const perMonth = amtForChart / months.length;
+      for (const m of months) {
+        monthlyTotals[m - 1] += perMonth;
+        monthlyDetails[m - 1][it.name] = (monthlyDetails[m - 1][it.name] || 0) + perMonth;
+      }
+    }
+
+    return {
+      it,
+      rule,
+      isUsd,
+      isExempt,
+      taxRate,
+      mvKrw,
+      annualBeforeKrw,
+      annualAfterKrw,
+      months,
+    };
+  });
+
+  // KPI 업데이트
+  const elAfter = document.getElementById("divAnnualAfterKrw");
+  if (elAfter) elAfter.textContent = fmtKrw(showAfter ? totalAfterKrw : totalBeforeKrw);
+  const elBeforeSub = document.getElementById("divAnnualBeforeSub");
+  if (elBeforeSub) {
+    elBeforeSub.textContent = showAfter
+      ? `세전 ${fmtKrw(totalBeforeKrw)} (세금 ${fmtKrw(totalBeforeKrw - totalAfterKrw)})`
+      : `세후 실수령 ${fmtKrw(totalAfterKrw)}`;
+  }
+
+  const annualDisplay = showAfter ? totalAfterKrw : totalBeforeKrw;
+  const elAvg = document.getElementById("divMonthlyAvgKrw");
+  if (elAvg) elAvg.textContent = fmtKrw(annualDisplay / 12);
+
+  let peakIdx = 0;
+  for (let i = 1; i < 12; i++) {
+    if (monthlyTotals[i] > monthlyTotals[peakIdx]) peakIdx = i;
+  }
+  const elPeak = document.getElementById("divPeakMonthSub");
+  if (elPeak) {
+    elPeak.textContent =
+      monthlyTotals[peakIdx] > 0
+        ? `최고 배당월: ${peakIdx + 1}월 (${fmtKrw(monthlyTotals[peakIdx])})`
+        : "배당 지급월을 설정해 보세요";
+  }
+
+  const yieldPct = totalMvKrw > 0 ? (annualDisplay / totalMvKrw) * 100 : 0;
+  const elYield = document.getElementById("divAvgYieldPct");
+  if (elYield) elYield.textContent = `${yieldPct.toFixed(2)}%`;
+
+  const elSaved = document.getElementById("divTaxSavedSub");
+  if (elSaved) {
+    elSaved.textContent = `절세계좌 세금 절약 약 ${fmtKrw(totalTaxSavedKrw)}/년`;
+  }
+
+  const elPayCount = document.getElementById("divPayingCount");
+  if (elPayCount) elPayCount.textContent = `${payingSyms.size}종목`;
+
+  // 월별 막대 차트 렌더링
+  const canvas = document.getElementById("dividendMonthlyChart");
+  if (canvas) {
+    if (dividendMonthlyChartInstance) dividendMonthlyChartInstance.destroy();
+    const curMonthIdx = new Date().getMonth();
+    dividendMonthlyChartInstance = new Chart(canvas.getContext("2d"), {
+      type: "bar",
+      data: {
+        labels: ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"],
+        datasets: [
+          {
+            label: showAfter ? "월별 예상 실수령 (세후)" : "월별 예상 배당금 (세전)",
+            data: monthlyTotals.map((v) => Math.round(v)),
+            backgroundColor: monthlyTotals.map((_, idx) =>
+              idx === curMonthIdx ? "#3182f6" : "rgba(49, 130, 246, 0.45)"
+            ),
+            borderRadius: 6,
+            maxBarThickness: 38,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => `${showAfter ? "세후" : "세전"} 합계: ${fmtKrw(ctx.raw)}`,
+              afterBody: (items) => {
+                const mIdx = items[0]?.dataIndex ?? 0;
+                const detailMap = monthlyDetails[mIdx] || {};
+                const entries = Object.entries(detailMap).sort((a, b) => b[1] - a[1]);
+                if (!entries.length) return [];
+                return ["", ...entries.map(([nm, val]) => `• ${nm}: ${fmtKrw(val)}`)];
+              },
+            },
+          },
+        },
+        scales: {
+          x: { grid: { display: false } },
+          y: {
+            beginAtZero: true,
+            ticks: {
+              callback: (v) => (v >= 10000 ? `${Math.round(v / 10000)}만` : `${v}`),
+            },
+          },
+        },
+      },
+    });
+  }
+
+  // 종목별 설정 테이블 (연간 세후 금액 내림차순)
+  rows.sort((a, b) => b.annualAfterKrw - a.annualAfterKrw || b.mvKrw - a.mvKrw);
+
+  if (rows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">보유 종목이 없습니다.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((r, idx) => {
+      const patKey = _monthsToPatternKey(r.months);
+      const unitHint = r.rule.mode === "PER_SHARE" ? (r.isUsd ? "$" : "원") : "%";
+      const taxBadge = r.isExempt
+        ? `<span class="div-tax-badge exempt">절세 0%</span>`
+        : `<span class="div-tax-badge">${r.isUsd ? "미국 15%" : "과세 15.4%"}</span>`;
+      const customTag = r.rule._isCustom
+        ? `<span style="font-size:10px;color:#3182f6;margin-left:4px;">수정됨</span>`
+        : "";
+
+      return `
+        <tr data-div-sym="${r.it.symbol}" data-div-row="${idx}">
+          <td>
+            <div class="cell-primary">${r.it.name}${customTag}</div>
+            <div class="cell-secondary">${r.it.symbol} • ${r.it._accLabel}</div>
+          </td>
+          <td class="text-right">${fmtQty(r.it.quantity)}</td>
+          <td>${taxBadge}</td>
+          <td>
+            <div class="div-edit-group">
+              <select class="div-inline-select" data-div-mode>
+                <option value="YIELD_PCT" ${r.rule.mode === "YIELD_PCT" ? "selected" : ""}>배당률(%)</option>
+                <option value="PER_SHARE" ${r.rule.mode === "PER_SHARE" ? "selected" : ""}>주당(${r.isUsd ? "$" : "원"})</option>
+              </select>
+              <input type="number" step="any" min="0" class="div-inline-input" data-div-val value="${r.rule.value ?? 0}" />
+              <span style="font-size:11px;color:var(--text-muted);">${unitHint}</span>
+            </div>
+          </td>
+          <td>
+            <select class="div-inline-select" data-div-pattern>
+              <option value="NONE" ${patKey === "NONE" ? "selected" : ""}>무배당</option>
+              <option value="MONTHLY" ${patKey === "MONTHLY" ? "selected" : ""}>월배당 (매월)</option>
+              <option value="Q14710" ${patKey === "Q14710" ? "selected" : ""}>분기 (1·4·7·10월)</option>
+              <option value="Q25811" ${patKey === "Q25811" ? "selected" : ""}>분기 (2·5·8·11월)</option>
+              <option value="Q36912" ${patKey === "Q36912" ? "selected" : ""}>분기 (3·6·9·12월)</option>
+              <option value="Q45811" ${patKey === "Q45811" ? "selected" : ""}>분기 (4·5·8·11월)</option>
+              <option value="SEMI_17" ${patKey === "SEMI_17" ? "selected" : ""}>반기 (1·7월)</option>
+              <option value="SEMI_410" ${patKey === "SEMI_410" ? "selected" : ""}>반기 (4·10월)</option>
+              <option value="ANNUAL_4" ${patKey === "ANNUAL_4" ? "selected" : ""}>연배당 (4월)</option>
+              ${patKey === "CUSTOM" ? `<option value="CUSTOM" selected>직접 (${r.months.join("·")}월)</option>` : ""}
+            </select>
+          </td>
+          <td class="text-right">${r.annualBeforeKrw > 0 ? fmtKrw(r.annualBeforeKrw) : "-"}</td>
+          <td class="text-right"><strong>${r.annualAfterKrw > 0 ? fmtKrw(r.annualAfterKrw) : "-"}</strong></td>
+          <td class="text-right">
+            <button type="button" class="btn-div-save" data-div-save>저장</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("[data-div-save]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tr = btn.closest("tr");
+      const sym = tr.getAttribute("data-div-sym");
+      const mode = tr.querySelector("[data-div-mode]").value;
+      const value = Number(tr.querySelector("[data-div-val]").value || 0);
+      const patKey = tr.querySelector("[data-div-pattern]").value;
+      const curRule = _getEffectiveDivRule(sym);
+      const months = patKey === "CUSTOM" ? curRule.months : DIV_MONTH_PATTERNS[patKey] || [];
+
+      btn.disabled = true;
+      btn.textContent = "저장중";
+      try {
+        const resp = await fetch("/api/dividends", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "upsert", symbol: sym, mode, value, months }),
+        });
+        const resData = await resp.json();
+        if (!resp.ok || resData.error) {
+          alert(resData.error || "배당 설정 저장 실패");
+        } else {
+          state.dividendConfig = resData.dividends;
+          renderDividendsTab();
+        }
+      } catch (e) {
+        alert("배당 설정 저장 중 오류가 발생했습니다.");
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 }
 
@@ -2405,6 +2934,12 @@ function switchTab(tabId) {
     fetchOrdersTab();
   } else if (tabId === "capital") {
     fetchCapitalData();
+  } else if (tabId === "dividends") {
+    if (!state.dividendConfig) {
+      fetchDividendConfig();
+    } else {
+      renderDividendsTab();
+    }
   }
   setTimeout(resizeAllCharts, 50);
 }
@@ -2802,8 +3337,36 @@ document.addEventListener("DOMContentLoaded", () => {
       "riaSaleCommInput",
       "riaSaleTaxInput",
     ].forEach((id) => (document.getElementById(id).value = ""));
+    riaSelectedSaleHolding = null;
+    document.getElementById("riaSaleSelectedInfo")?.classList.add("hidden");
+    document.querySelectorAll("#riaSaleQuickChips .ria-quick-chip").forEach((c) => c.classList.remove("active"));
     state.historyData = null;
     await fetchDashboard(false);
+  });
+
+  // RIA 매도 수량 변경 및 25%/50%/전량 퀵 버튼 이벤트
+  document.getElementById("riaSaleQtyInput")?.addEventListener("input", () => {
+    updateRiaSaleAutoAmounts();
+  });
+  document.querySelectorAll("#riaSaleQtyQuickBtns .btn-qty-pct").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!riaSelectedSaleHolding) {
+        alert("먼저 위에서 보유 종목을 선택해 주세요.");
+        return;
+      }
+      const pct = Number(btn.getAttribute("data-sale-pct") || 1);
+      const heldQty = Number(riaSelectedSaleHolding.quantity || 0);
+      if (heldQty <= 0) return;
+      const isKrw = riaSelectedSaleHolding.currency !== "USD";
+      const calcQty =
+        pct >= 1
+          ? heldQty
+          : isKrw
+          ? Math.max(1, Math.floor(heldQty * pct))
+          : Number((heldQty * pct).toFixed(6));
+      document.getElementById("riaSaleQtyInput").value = Number(calcQty.toFixed(6));
+      updateRiaSaleAutoAmounts();
+    });
   });
 
   document.querySelectorAll("#weightModeTabs .mini-tab").forEach((btn) => {
@@ -2814,6 +3377,17 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.classList.add("active");
       state.weightChartMode = btn.getAttribute("data-mode");
       renderWeightChart();
+    });
+  });
+
+  document.querySelectorAll("#dividendTaxModeTabs .mini-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document
+        .querySelectorAll("#dividendTaxModeTabs .mini-tab")
+        .forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.dividendTaxMode = btn.getAttribute("data-div-tax") || "after";
+      renderDividendsTab();
     });
   });
 

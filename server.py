@@ -20,6 +20,7 @@ STATIC_DIR = BASE_DIR / "static"
 ENV_FILE = BASE_DIR / ".env"
 RIA_FILE = BASE_DIR / "ria_holdings.json"
 CAPITAL_FILE = BASE_DIR / "capital_ledger.json"
+DIVIDEND_FILE = BASE_DIR / "dividend_config.json"
 
 TOSS_BASE_URL = "https://openapi.tossinvest.com"
 
@@ -465,6 +466,49 @@ def save_ria_holdings(data):
 
 
 _CAPITAL_LOCK = threading.RLock()
+_DIVIDEND_LOCK = threading.RLock()
+
+# 주요 국내·미국 종목 및 ETF 기본 배당 추정치 (사용자가 UI에서 언제든 수정 가능)
+DEFAULT_DIVIDEND_PRESETS = {
+    "005930": {"mode": "PER_SHARE", "value": 1444, "months": [4, 5, 8, 11], "note": "삼성전자 분기배당"},
+    "000660": {"mode": "PER_SHARE", "value": 2200, "months": [4, 5, 8, 11], "note": "SK하이닉스 분기배당"},
+    "102110": {"mode": "YIELD_PCT", "value": 2.0, "months": [1, 4, 7, 10], "note": "TIGER 200 분기분배"},
+    "133690": {"mode": "YIELD_PCT", "value": 0.6, "months": [1, 4, 7, 10], "note": "TIGER 미국나스닥100 분기분배"},
+    "360750": {"mode": "YIELD_PCT", "value": 1.2, "months": [1, 4, 7, 10], "note": "TIGER 미국S&P500 분기분배"},
+    "006800": {"mode": "PER_SHARE", "value": 250, "months": [4], "note": "미래에셋증권 연배당"},
+    "263750": {"mode": "YIELD_PCT", "value": 0.0, "months": [], "note": "무배당"},
+    "AAPL": {"mode": "PER_SHARE", "value": 1.00, "months": [2, 5, 8, 11], "note": "Apple 분기배당"},
+    "MSFT": {"mode": "PER_SHARE", "value": 3.32, "months": [3, 6, 9, 12], "note": "Microsoft 분기배당"},
+    "META": {"mode": "PER_SHARE", "value": 2.10, "months": [3, 6, 9, 12], "note": "Meta 분기배당"},
+    "DIS": {"mode": "PER_SHARE", "value": 1.00, "months": [1, 7], "note": "Disney 반기배당"},
+    "TSLA": {"mode": "YIELD_PCT", "value": 0.0, "months": [], "note": "무배당"},
+    "IONQ": {"mode": "YIELD_PCT", "value": 0.0, "months": [], "note": "무배당"},
+}
+
+
+def load_dividend_config():
+    with _DIVIDEND_LOCK:
+        custom = {}
+        if DIVIDEND_FILE.exists():
+            try:
+                loaded = json.loads(DIVIDEND_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    custom = loaded.get("symbols") if isinstance(loaded.get("symbols"), dict) else loaded
+            except Exception:
+                custom = {}
+        return {
+            "presets": DEFAULT_DIVIDEND_PRESETS,
+            "symbols": custom,
+        }
+
+
+def save_dividend_config(symbols_map):
+    with _DIVIDEND_LOCK:
+        payload = {
+            "updatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "symbols": symbols_map,
+        }
+        _atomic_write_text(DIVIDEND_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
 
 KR_FIXED_HOLIDAYS = {
     (1, 1),   # 신정
@@ -3151,6 +3195,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                 self._send_json(get_capital_summary())
                 return
 
+            if path == "/api/dividends":
+                self._send_json(load_dividend_config())
+                return
+
             if path == "/api/orders":
                 accounts = toss_client.get_accounts()
                 seq = qval("accountSeq") or (accounts[0]["accountSeq"] if accounts else 1)
@@ -3496,6 +3544,36 @@ class AppHandler(SimpleHTTPRequestHandler):
                             item["note"] = str(body["note"])
                         save_capital_ledger(ledger)
                     self._send_json({"ok": True, "summary": get_capital_summary()})
+                    return
+
+            if path == "/api/dividends":
+                cfg = load_dividend_config()
+                symbols_map = dict(cfg.get("symbols") or {})
+                action = body.get("action", "upsert")
+                sym = (body.get("symbol") or "").strip().upper()
+                if not sym:
+                    self._send_json({"error": "종목코드(symbol)가 필요합니다."}, status=400)
+                    return
+                if action == "upsert":
+                    mode = (body.get("mode") or "YIELD_PCT").strip().upper()
+                    if mode not in ("YIELD_PCT", "PER_SHARE"):
+                        mode = "YIELD_PCT"
+                    value = max(0.0, to_float(body.get("value"), 0.0))
+                    raw_months = body.get("months") or []
+                    months = sorted({int(m) for m in raw_months if str(m).isdigit() and 1 <= int(m) <= 12})
+                    symbols_map[sym] = {
+                        "mode": mode,
+                        "value": value,
+                        "months": months,
+                        "note": (body.get("note") or "").strip(),
+                    }
+                    save_dividend_config(symbols_map)
+                    self._send_json({"ok": True, "dividends": load_dividend_config()})
+                    return
+                elif action == "reset":
+                    symbols_map.pop(sym, None)
+                    save_dividend_config(symbols_map)
+                    self._send_json({"ok": True, "dividends": load_dividend_config()})
                     return
 
             self._send_json({"error": "Not found"}, status=404)
