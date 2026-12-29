@@ -495,53 +495,70 @@ def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
     else:
         candidates = [sym.replace(".", "-")]
 
+    hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]
+    got_valid_response = False
+
     for y_sym in candidates:
-        url = (
-            f"https://query1.finance.yahoo.com/v8/finance/chart/"
-            f"{urllib.parse.quote(y_sym)}?range=1y&interval=1mo&events=div"
-        )
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Accept": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            results = (payload.get("chart") or {}).get("result") or []
-            if not results:
-                continue
-            res = results[0]
-            divs_dict = ((res.get("events") or {}).get("dividends") or {})
-            divs = list(divs_dict.values())
-            monthly_map = {}
-            total_amt = 0.0
-            for d in divs:
-                amt = to_float(d.get("amount"), 0.0)
-                ts = d.get("date")
-                if amt <= 0 or not ts:
+        for attempt in range(3):
+            host = hosts[attempt % len(hosts)]
+            url = (
+                f"https://{host}/v8/finance/chart/"
+                f"{urllib.parse.quote(y_sym)}?range=1y&interval=1mo&events=div"
+            )
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "application/json",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                results = (payload.get("chart") or {}).get("result") or []
+                if not results:
+                    break  # symbol not found on this suffix (.KS), try next (.KQ)
+                got_valid_response = True
+                res = results[0]
+                divs_dict = ((res.get("events") or {}).get("dividends") or {})
+                divs = list(divs_dict.values())
+                monthly_map = {}
+                total_amt = 0.0
+                for d in divs:
+                    amt = to_float(d.get("amount"), 0.0)
+                    ts = d.get("date")
+                    if amt <= 0 or not ts:
+                        continue
+                    m = datetime.datetime.fromtimestamp(int(ts)).month
+                    monthly_map[str(m)] = round(monthly_map.get(str(m), 0.0) + amt, 6)
+                    total_amt += amt
+                months = sorted(int(k) for k in monthly_map.keys())
+                return {
+                    "symbol": sym,
+                    "yahooSymbol": y_sym,
+                    "mode": "PER_SHARE",
+                    "value": round(total_amt, 4),
+                    "annualPerShare": round(total_amt, 4),
+                    "months": months,
+                    "monthlyAmounts": monthly_map,
+                    "payoutCount": len(divs),
+                    "frequencyLabel": _classify_div_frequency(months),
+                    "source": "YAHOO_AUTO",
+                    "verified": True,
+                    "ts": time.time(),
+                }
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    break  # wrong suffix (.KS vs .KQ), try next candidate immediately
+                if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(0.7 * (attempt + 1))
                     continue
-                m = datetime.datetime.fromtimestamp(int(ts)).month
-                monthly_map[str(m)] = round(monthly_map.get(str(m), 0.0) + amt, 6)
-                total_amt += amt
-            months = sorted(int(k) for k in monthly_map.keys())
-            return {
-                "symbol": sym,
-                "yahooSymbol": y_sym,
-                "mode": "PER_SHARE",
-                "value": round(total_amt, 4),
-                "annualPerShare": round(total_amt, 4),
-                "months": months,
-                "monthlyAmounts": monthly_map,
-                "payoutCount": len(divs),
-                "frequencyLabel": _classify_div_frequency(months),
-                "source": "YAHOO_AUTO",
-                "ts": time.time(),
-            }
-        except Exception:
-            continue
+                break
+            except Exception:
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                break
 
     return {
         "symbol": sym,
@@ -552,8 +569,9 @@ def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
         "months": [],
         "monthlyAmounts": {},
         "payoutCount": 0,
-        "frequencyLabel": "무배당",
+        "frequencyLabel": "무배당" if got_valid_response else "조회 실패",
         "source": "YAHOO_AUTO",
+        "verified": got_valid_response,
         "ts": time.time(),
     }
 
@@ -580,23 +598,42 @@ def fetch_auto_dividends(symbol_currency_pairs, force_refresh=False):
         if not s:
             continue
         entry = cache.get(s)
-        if force_refresh or not entry or (now - to_float(entry.get("ts"), 0.0) > DIVIDEND_CACHE_TTL_SEC):
+        is_stale = (
+            force_refresh
+            or not entry
+            or not entry.get("verified")
+            or (now - to_float(entry.get("ts"), 0.0) > DIVIDEND_CACHE_TTL_SEC)
+        )
+        if is_stale:
             to_fetch.append((s, curr))
 
     if to_fetch:
         unique_fetch = list({s: c for s, c in to_fetch}.items())
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            fetched = list(ex.map(lambda sc: _fetch_yahoo_dividend_single(sc[0], sc[1]), unique_fetch))
+
+        def _throttled_fetch(idx_sc):
+            idx, (s, c) = idx_sc
+            if idx > 0:
+                time.sleep(0.22 * (idx % 2) + 0.12)
+            return _fetch_yahoo_dividend_single(s, c)
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fetched = list(ex.map(_throttled_fetch, enumerate(unique_fetch)))
+
+        changed = False
         with _DIVIDEND_LOCK:
             for item in fetched:
-                cache[item["symbol"]] = item
-            try:
-                _atomic_write_text(
-                    DIVIDEND_CACHE_FILE,
-                    json.dumps(cache, ensure_ascii=False, indent=2),
-                )
-            except Exception:
-                pass
+                # Only persist verified responses (never cache 429/network errors as 무배당!)
+                if item.get("verified"):
+                    cache[item["symbol"]] = item
+                    changed = True
+            if changed:
+                try:
+                    _atomic_write_text(
+                        DIVIDEND_CACHE_FILE,
+                        json.dumps(cache, ensure_ascii=False, indent=2),
+                    )
+                except Exception:
+                    pass
     return dict(cache)
 
 
