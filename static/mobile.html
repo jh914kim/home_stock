@@ -55,7 +55,7 @@
       color: var(--text-main);
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
-      padding-bottom: calc(70px + var(--safe-bottom));
+      padding-bottom: calc(20px + var(--safe-bottom));
       user-select: none;
     }
 
@@ -2025,21 +2025,6 @@
 
   </main>
 
-  <!-- 하단 고정 바 -->
-  <footer class="mobile-footer-bar">
-    <div class="footer-left">
-      <span class="footer-status" id="footerScopeText">전체 합산 조회 중</span>
-    </div>
-    <a href="/?view=pc" class="pc-mode-link" id="btnGoPcFooter">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
-        <line x1="8" y1="21" x2="16" y2="21"></line>
-        <line x1="12" y1="17" x2="12" y2="21"></line>
-      </svg>
-      <span>PC 전체 화면</span>
-    </a>
-  </footer>
-
   <!-- 종목 상세 바텀시트 모달 -->
   <div class="modal-overlay" id="sheetOverlay">
     <div class="bottom-sheet" id="bottomSheet">
@@ -3441,7 +3426,8 @@
           KIS_4: '한투 위탁',
         };
         const scopeTitle = scopeLabels[state.scope] || chip.textContent.trim();
-        document.getElementById('footerScopeText').textContent = `${scopeTitle} 조회 중`;
+        const footerScopeEl = document.getElementById('footerScopeText');
+        if (footerScopeEl) footerScopeEl.textContent = `${scopeTitle} 조회 중`;
         loadData(false);
       });
 
