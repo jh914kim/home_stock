@@ -43,6 +43,8 @@ SENSITIVE_ENV_KEYS = {
 _CRYPTO_LOCK = threading.RLock()
 _UNLOCKED_MASTER_PW = None
 _DECRYPTED_ENV_CACHE = {}
+_AUTH_CACHE_KEY = secrets.token_bytes(32)
+_AUTH_VERIFIED_TOKENS = {}  # env_mtime -> set of hmac digests
 PBKDF2_ITERATIONS = 200_000
 
 
@@ -2953,20 +2955,32 @@ class AppHandler(SimpleHTTPRequestHandler):
             auth_header = self.headers.get("Authorization") or ""
             authorized = False
             if auth_header.startswith("Basic "):
-                try:
-                    decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
-                    user_in, pw_in = decoded.split(":", 1)
-                    user_hash = raw_map.get("DASHBOARD_USER_HASH")
-                    user_plain = raw_map.get("DASHBOARD_USER")
-                    user_ok = True
-                    if user_hash:
-                        user_ok = verify_password_hash(user_in, user_hash)
-                    elif user_plain:
-                        user_ok = hmac.compare_digest(user_in, user_plain)
-                    if user_ok and unlock_with_password(pw_in):
+                env_mtime = ENV_FILE.stat().st_mtime if ENV_FILE.exists() else 0.0
+                auth_digest = hmac.new(
+                    _AUTH_CACHE_KEY, auth_header.encode("utf-8"), hashlib.sha256
+                ).digest()
+                with _CRYPTO_LOCK:
+                    cached_set = _AUTH_VERIFIED_TOKENS.get(env_mtime)
+                    if cached_set and auth_digest in cached_set and _UNLOCKED_MASTER_PW:
                         authorized = True
-                except Exception:
-                    authorized = False
+                if not authorized:
+                    try:
+                        decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+                        user_in, pw_in = decoded.split(":", 1)
+                        user_hash = raw_map.get("DASHBOARD_USER_HASH")
+                        user_plain = raw_map.get("DASHBOARD_USER")
+                        user_ok = True
+                        if user_hash:
+                            user_ok = verify_password_hash(user_in, user_hash)
+                        elif user_plain:
+                            user_ok = hmac.compare_digest(user_in, user_plain)
+                        if user_ok and unlock_with_password(pw_in):
+                            authorized = True
+                            with _CRYPTO_LOCK:
+                                _AUTH_VERIFIED_TOKENS.clear()
+                                _AUTH_VERIFIED_TOKENS[env_mtime] = {auth_digest}
+                    except Exception:
+                        authorized = False
             if not authorized:
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="Integrated Stock Portfolio"')
