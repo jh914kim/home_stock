@@ -1,7 +1,8 @@
 // Service Worker for Integrated Stock Portfolio PWA
-const CACHE_NAME = 'stock-pwa-v7';
+const CACHE_NAME = 'stock-pwa-v8';
 const PRECACHE_URLS = [
   '/manifest.json',
+  '/chart.umd.min.js',
   '/icon-192.png',
   '/icon-512.png',
   '/icon-maskable-192.png',
@@ -39,7 +40,28 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Navigation requests: Network-first, fallback to cache
+  // 2. Immutable static assets (Chart.js, icons): Cache-first for instant load
+  if (
+    url.pathname === '/chart.umd.min.js' ||
+    url.pathname.endsWith('.png') ||
+    url.pathname.endsWith('.ico')
+  ) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200 && event.request.method === 'GET') {
+            const resClone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, resClone));
+          }
+          return networkResponse;
+        });
+      })
+    );
+    return;
+  }
+
+  // 3. Navigation requests: Network-first, fallback to cache
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request)

@@ -1632,11 +1632,10 @@ body {
   font-size: 11.5px;
   color: var(--text-muted);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  gap: 3px 5px;
+  line-height: 1.35;
 }
 .hero-profit-sub-row .sub-sep {
   color: var(--border);

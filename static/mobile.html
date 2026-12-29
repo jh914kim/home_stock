@@ -2301,7 +2301,7 @@
 
       // 5. 순수 원금 계산 (토글 켜져 있을 때)
       const cap = state.capital || (d && d.capitalSummary);
-      const pureCap = (cap && cap.totalNetCapitalKrw) || 226942111;
+      const pureCap = (cap && cap.totalNetCapitalKrw) || 0;
       const pureProfit = mv - pureCap;
       const pureRate = pureCap > 0 ? (pureProfit / pureCap) * 100 : 0;
 

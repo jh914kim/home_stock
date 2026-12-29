@@ -45,7 +45,41 @@ _UNLOCKED_MASTER_PW = None
 _DECRYPTED_ENV_CACHE = {}
 _AUTH_CACHE_KEY = secrets.token_bytes(32)
 _AUTH_VERIFIED_TOKENS = {}  # env_mtime -> set of hmac digests
+_POST_UNLOCK_WARMUP_DONE = False
+_DASHBOARD_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE = {}  # (scope, use_nxt) -> (ts, data)
+DASHBOARD_CACHE_TTL_SEC = 25.0
 PBKDF2_ITERATIONS = 200_000
+
+
+def _atomic_write_text(path: Path, content: str):
+    tmp_path = path.parent / f".{path.name}.{threading.get_ident()}.tmp"
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def invalidate_dashboard_cache():
+    with _DASHBOARD_CACHE_LOCK:
+        _DASHBOARD_CACHE.clear()
+
+
+def _trigger_post_unlock_warmup():
+    global _POST_UNLOCK_WARMUP_DONE
+    if _POST_UNLOCK_WARMUP_DONE:
+        return
+    _POST_UNLOCK_WARMUP_DONE = True
+
+    def _warmup():
+        try:
+            toss_client.ensure_universe_loaded()
+        except Exception:
+            pass
+        try:
+            kis_client.auto_renew_tokens_if_needed(lead_time_seconds=7200)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warmup, daemon=True, name="PostUnlockWarmup").start()
 
 
 def _b64e(b: bytes) -> str:
@@ -196,7 +230,7 @@ def encrypt_env_file_with_password(password: str, old_password: str = None):
         if "DASHBOARD_PASSWORD_HASH" not in handled_keys:
             new_lines.append(f"DASHBOARD_PASSWORD_HASH={pw_hash}")
 
-        ENV_FILE.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        _atomic_write_text(ENV_FILE, "\n".join(new_lines) + "\n")
         _DECRYPTED_ENV_CACHE.clear()
 
 
@@ -225,6 +259,7 @@ def unlock_with_password(password: str) -> bool:
             if needs_enc:
                 encrypt_env_file_with_password(password)
             _UNLOCKED_MASTER_PW = password
+            _trigger_post_unlock_warmup()
             return True
 
         return False
@@ -422,7 +457,8 @@ def summarize_ria_sales(sales: list) -> dict:
 
 
 def save_ria_holdings(data):
-    RIA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(RIA_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+    invalidate_dashboard_cache()
 
 
 _CAPITAL_LOCK = threading.RLock()
@@ -508,7 +544,8 @@ def load_capital_ledger():
 
 def save_capital_ledger(data):
     with _CAPITAL_LOCK:
-        CAPITAL_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(CAPITAL_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+        invalidate_dashboard_cache()
 
 
 def sync_recurring_capital_transactions(ledger=None):
@@ -1039,9 +1076,9 @@ class KisApiClient:
             raw_json = json.dumps(tokens, ensure_ascii=False, indent=2)
             pw = _UNLOCKED_MASTER_PW or os.environ.get("DASHBOARD_MASTER_PW")
             if pw:
-                KIS_TOKENS_PATH.write_text(encrypt_secret(raw_json, pw), encoding="utf-8")
+                _atomic_write_text(KIS_TOKENS_PATH, encrypt_secret(raw_json, pw))
             else:
-                KIS_TOKENS_PATH.write_text(raw_json, encoding="utf-8")
+                _atomic_write_text(KIS_TOKENS_PATH, raw_json)
         except Exception:
             pass
 
@@ -3058,7 +3095,17 @@ class AppHandler(SimpleHTTPRequestHandler):
                 scope = qval("scope", "ALL")
                 force = self._allow_force_refresh("dashboard", qval("refresh") == "1")
                 use_nxt = qval("nxt", "1") != "0"
+                cache_key = (scope, use_nxt)
+                if not force:
+                    with _DASHBOARD_CACHE_LOCK:
+                        cached = _DASHBOARD_CACHE.get(cache_key)
+                        if cached and (time.time() - cached[0] < DASHBOARD_CACHE_TTL_SEC):
+                            self._send_json(cached[1])
+                            return
                 data = build_dashboard_data(account_scope=scope, force_accounts=force, use_nxt=use_nxt)
+                if not data.get("error"):
+                    with _DASHBOARD_CACHE_LOCK:
+                        _DASHBOARD_CACHE[cache_key] = (time.time(), data)
                 self._send_json(data)
                 return
 

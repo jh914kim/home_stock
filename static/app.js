@@ -393,7 +393,7 @@ function renderHeroSection() {
 
   // Pure Capital (내가 넣은 순수 현금 원금) 업데이트
   const cap = state.capital || (state.dashboard && state.dashboard.capitalSummary);
-  const pureCap = (cap && cap.totalNetCapitalKrw) || 226942111;
+  const pureCap = (cap && cap.totalNetCapitalKrw) || 0;
   const pureEl = document.getElementById("heroPureCapitalKrw");
   if (pureEl) {
     pureEl.textContent = fmtKrw(pureCap);
