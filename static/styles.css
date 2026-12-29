@@ -974,10 +974,11 @@ body {
 }
 
 .holdings-table tfoot td {
-  padding: 16px 14px;
+  padding: 16px 10px;
   font-weight: 800;
   background: var(--surface-alt);
   border-top: 2px solid var(--border);
+  white-space: nowrap;
 }
 
 .text-right {
