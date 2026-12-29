@@ -2384,39 +2384,8 @@ function _isTaxExemptAccount(accountTag) {
   return tag === "KIS_1" || tag === "KIS_2" || tag === "KIS_3";
 }
 
-function _getEffectiveDivRule(symbol) {
-  const cfg = state.dividendConfig || { presets: {}, symbols: {} };
-  const sym = String(symbol || "").toUpperCase();
-  if (cfg.symbols && cfg.symbols[sym]) return { ...cfg.symbols[sym], _isCustom: true };
-  if (cfg.presets && cfg.presets[sym]) return { ...cfg.presets[sym], _isCustom: false };
-  return { mode: "YIELD_PCT", value: 0, months: [], note: "", _isCustom: false };
-}
-
-async function fetchDividendConfig() {
-  try {
-    const res = await fetch("/api/dividends?_t=" + Date.now());
-    if (res.ok) {
-      state.dividendConfig = await res.json();
-    }
-  } catch (err) {
-    console.error("배당 설정 조회 실패:", err);
-  }
-  renderDividendsTab();
-}
-
-function renderDividendsTab() {
-  const tbody = document.getElementById("dividendTableBody");
-  if (!tbody) return;
-  const d = state.dashboard;
-  if (!d) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">대시보드 데이터를 먼저 불러오는 중입니다...</td></tr>`;
-    return;
-  }
-
-  const fx = d.exchangeRate?.rate || 1350;
-  const showAfter = state.dividendTaxMode !== "before";
-
-  // 계좌별 개별 보유 항목 수집 (절세 계좌 vs 일반 과세 계좌 세율 정확 반영!)
+function _collectAllHoldingsForDividends(d) {
+  if (!d) return [];
   const holdings = [];
   for (const it of d.brokerageItems || []) {
     holdings.push({ ...it, _accTag: "BROKERAGE", _accLabel: "토스 종합" });
@@ -2437,6 +2406,62 @@ function renderDividendsTab() {
       });
     }
   }
+  return holdings;
+}
+
+function _getEffectiveDivRule(symbol) {
+  const cfg = state.dividendConfig || { auto: {}, symbols: {} };
+  const sym = String(symbol || "").toUpperCase();
+  if (cfg.symbols && cfg.symbols[sym]) return { ...cfg.symbols[sym], _isCustom: true };
+  if (cfg.auto && cfg.auto[sym]) return { ...cfg.auto[sym], _isCustom: false };
+  return { mode: "PER_SHARE", value: 0, annualPerShare: 0, months: [], monthlyAmounts: {}, frequencyLabel: "무배당", _isCustom: false };
+}
+
+async function fetchDividendConfig(forceRefresh = false) {
+  const tbody = document.getElementById("dividendTableBody");
+  if (tbody && (!state.dividendConfig || forceRefresh)) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">최근 1년 실제 배당 이력을 자동으로 불러오는 중입니다...</td></tr>`;
+  }
+  try {
+    const holdings = _collectAllHoldingsForDividends(state.dashboard);
+    const seen = new Map();
+    for (const it of holdings) {
+      if (it.symbol && !seen.has(it.symbol)) {
+        seen.set(it.symbol, it.currency || "KRW");
+      }
+    }
+    const symParam = Array.from(seen.entries())
+      .map(([s, c]) => `${s}:${c}`)
+      .join(",");
+    const qs = new URLSearchParams({ _t: String(Date.now()) });
+    if (symParam) qs.set("symbols", symParam);
+    if (forceRefresh) qs.set("refresh", "1");
+    const res = await fetch(`/api/dividends?${qs.toString()}`);
+    if (!res.ok) {
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">배당 API 응답 오류 (HTTP ${res.status}) — 서버를 재시작(반영)해 주세요.</td></tr>`;
+      }
+      return;
+    }
+    state.dividendConfig = await res.json();
+  } catch (err) {
+    console.error("배당 설정 조회 실패:", err);
+  }
+  renderDividendsTab();
+}
+
+function renderDividendsTab() {
+  const tbody = document.getElementById("dividendTableBody");
+  if (!tbody) return;
+  const d = state.dashboard;
+  if (!d) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">대시보드 데이터를 먼저 불러오는 중입니다...</td></tr>`;
+    return;
+  }
+
+  const fx = d.exchangeRate?.rate || 1350;
+  const showAfter = state.dividendTaxMode !== "before";
+  const holdings = _collectAllHoldingsForDividends(d);
 
   let totalMvKrw = 0;
   let totalBeforeKrw = 0;
@@ -2444,7 +2469,6 @@ function renderDividendsTab() {
   let totalTaxSavedKrw = 0;
   const payingSyms = new Set();
 
-  // 월별 합계 및 종목별 상세 (1..12)
   const monthlyTotals = Array(12).fill(0);
   const monthlyDetails = Array.from({ length: 12 }, () => ({}));
 
@@ -2460,13 +2484,15 @@ function renderDividendsTab() {
     );
     totalMvKrw += mvKrw;
 
+    const perShareVal = Number(rule.annualPerShare ?? rule.value ?? 0);
     let annualBeforeKrw = 0;
-    if (rule.mode === "PER_SHARE") {
-      annualBeforeKrw = qty * Number(rule.value || 0) * (isUsd ? fx : 1);
-    } else {
+    if (rule.mode === "YIELD_PCT") {
       annualBeforeKrw = mvKrw * (Number(rule.value || 0) / 100);
+    } else {
+      annualBeforeKrw = qty * perShareVal * (isUsd ? fx : 1);
     }
 
+    const yieldPctItem = mvKrw > 0 ? (annualBeforeKrw / mvKrw) * 100 : 0;
     const isExempt = _isTaxExemptAccount(it._accTag);
     const normalTaxRate = isUsd ? 0.15 : 0.154;
     const taxRate = isExempt ? 0.0 : normalTaxRate;
@@ -2480,13 +2506,27 @@ function renderDividendsTab() {
     totalAfterKrw += annualAfterKrw;
 
     const months = (rule.months || []).filter((m) => m >= 1 && m <= 12);
+    const monthlyAmounts = rule.monthlyAmounts || {};
     if (annualBeforeKrw > 0 && months.length > 0) {
       payingSyms.add(it.symbol);
-      const amtForChart = showAfter ? annualAfterKrw : annualBeforeKrw;
-      const perMonth = amtForChart / months.length;
-      for (const m of months) {
-        monthlyTotals[m - 1] += perMonth;
-        monthlyDetails[m - 1][it.name] = (monthlyDetails[m - 1][it.name] || 0) + perMonth;
+      const taxMult = showAfter ? 1 - taxRate : 1.0;
+      const hasExactMonthly =
+        rule.mode !== "YIELD_PCT" && Object.keys(monthlyAmounts).length > 0;
+      if (hasExactMonthly) {
+        for (const [mStr, amtPerShare] of Object.entries(monthlyAmounts)) {
+          const m = Number(mStr);
+          if (m >= 1 && m <= 12 && Number(amtPerShare) > 0) {
+            const val = qty * Number(amtPerShare) * (isUsd ? fx : 1) * taxMult;
+            monthlyTotals[m - 1] += val;
+            monthlyDetails[m - 1][it.name] = (monthlyDetails[m - 1][it.name] || 0) + val;
+          }
+        }
+      } else {
+        const perMonth = (annualBeforeKrw * taxMult) / months.length;
+        for (const m of months) {
+          monthlyTotals[m - 1] += perMonth;
+          monthlyDetails[m - 1][it.name] = (monthlyDetails[m - 1][it.name] || 0) + perMonth;
+        }
       }
     }
 
@@ -2497,6 +2537,8 @@ function renderDividendsTab() {
       isExempt,
       taxRate,
       mvKrw,
+      perShareVal,
+      yieldPctItem,
       annualBeforeKrw,
       annualAfterKrw,
       months,
@@ -2526,7 +2568,7 @@ function renderDividendsTab() {
     elPeak.textContent =
       monthlyTotals[peakIdx] > 0
         ? `최고 배당월: ${peakIdx + 1}월 (${fmtKrw(monthlyTotals[peakIdx])})`
-        : "배당 지급월을 설정해 보세요";
+        : "최근 1년 배당 이력 없음";
   }
 
   const yieldPct = totalMvKrw > 0 ? (annualDisplay / totalMvKrw) * 100 : 0;
@@ -2593,7 +2635,7 @@ function renderDividendsTab() {
     });
   }
 
-  // 종목별 설정 테이블 (연간 세후 금액 내림차순)
+  // 종목별 자동 조회 테이블 (연간 세후 금액 내림차순)
   rows.sort((a, b) => b.annualAfterKrw - a.annualAfterKrw || b.mvKrw - a.mvKrw);
 
   if (rows.length === 0) {
@@ -2602,90 +2644,37 @@ function renderDividendsTab() {
   }
 
   tbody.innerHTML = rows
-    .map((r, idx) => {
-      const patKey = _monthsToPatternKey(r.months);
-      const unitHint = r.rule.mode === "PER_SHARE" ? (r.isUsd ? "$" : "원") : "%";
+    .map((r) => {
       const taxBadge = r.isExempt
         ? `<span class="div-tax-badge exempt">절세 0%</span>`
         : `<span class="div-tax-badge">${r.isUsd ? "미국 15%" : "과세 15.4%"}</span>`;
-      const customTag = r.rule._isCustom
-        ? `<span style="font-size:10px;color:#3182f6;margin-left:4px;">수정됨</span>`
-        : "";
+      const perShareText =
+        r.perShareVal > 0
+          ? r.isUsd
+            ? `$${r.perShareVal.toFixed(2)}`
+            : `${Math.round(r.perShareVal).toLocaleString()}원`
+          : "-";
+      const yieldText = r.yieldPctItem > 0 ? `${r.yieldPctItem.toFixed(2)}%` : "-";
+      const freqLabel = r.rule.frequencyLabel || (r.months.length > 0 ? `연 ${r.months.length}회` : "무배당");
+      const monthsText = r.months.length > 0 ? ` (${r.months.join("·")}월)` : "";
 
       return `
-        <tr data-div-sym="${r.it.symbol}" data-div-row="${idx}">
+        <tr>
           <td>
-            <div class="cell-primary">${r.it.name}${customTag}</div>
+            <div class="cell-primary">${r.it.name}</div>
             <div class="cell-secondary">${r.it.symbol} • ${r.it._accLabel}</div>
           </td>
           <td class="text-right">${fmtQty(r.it.quantity)}</td>
           <td>${taxBadge}</td>
-          <td>
-            <div class="div-edit-group">
-              <select class="div-inline-select" data-div-mode>
-                <option value="YIELD_PCT" ${r.rule.mode === "YIELD_PCT" ? "selected" : ""}>배당률(%)</option>
-                <option value="PER_SHARE" ${r.rule.mode === "PER_SHARE" ? "selected" : ""}>주당(${r.isUsd ? "$" : "원"})</option>
-              </select>
-              <input type="number" step="any" min="0" class="div-inline-input" data-div-val value="${r.rule.value ?? 0}" />
-              <span style="font-size:11px;color:var(--text-muted);">${unitHint}</span>
-            </div>
-          </td>
-          <td>
-            <select class="div-inline-select" data-div-pattern>
-              <option value="NONE" ${patKey === "NONE" ? "selected" : ""}>무배당</option>
-              <option value="MONTHLY" ${patKey === "MONTHLY" ? "selected" : ""}>월배당 (매월)</option>
-              <option value="Q14710" ${patKey === "Q14710" ? "selected" : ""}>분기 (1·4·7·10월)</option>
-              <option value="Q25811" ${patKey === "Q25811" ? "selected" : ""}>분기 (2·5·8·11월)</option>
-              <option value="Q36912" ${patKey === "Q36912" ? "selected" : ""}>분기 (3·6·9·12월)</option>
-              <option value="Q45811" ${patKey === "Q45811" ? "selected" : ""}>분기 (4·5·8·11월)</option>
-              <option value="SEMI_17" ${patKey === "SEMI_17" ? "selected" : ""}>반기 (1·7월)</option>
-              <option value="SEMI_410" ${patKey === "SEMI_410" ? "selected" : ""}>반기 (4·10월)</option>
-              <option value="ANNUAL_4" ${patKey === "ANNUAL_4" ? "selected" : ""}>연배당 (4월)</option>
-              ${patKey === "CUSTOM" ? `<option value="CUSTOM" selected>직접 (${r.months.join("·")}월)</option>` : ""}
-            </select>
-          </td>
+          <td class="text-right">${perShareText}</td>
+          <td class="text-right"><strong>${yieldText}</strong></td>
+          <td><span style="font-weight:600;color:var(--text-main);">${freqLabel}</span><span style="font-size:12px;color:var(--text-muted);">${monthsText}</span></td>
           <td class="text-right">${r.annualBeforeKrw > 0 ? fmtKrw(r.annualBeforeKrw) : "-"}</td>
           <td class="text-right"><strong>${r.annualAfterKrw > 0 ? fmtKrw(r.annualAfterKrw) : "-"}</strong></td>
-          <td class="text-right">
-            <button type="button" class="btn-div-save" data-div-save>저장</button>
-          </td>
         </tr>
       `;
     })
     .join("");
-
-  tbody.querySelectorAll("[data-div-save]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tr = btn.closest("tr");
-      const sym = tr.getAttribute("data-div-sym");
-      const mode = tr.querySelector("[data-div-mode]").value;
-      const value = Number(tr.querySelector("[data-div-val]").value || 0);
-      const patKey = tr.querySelector("[data-div-pattern]").value;
-      const curRule = _getEffectiveDivRule(sym);
-      const months = patKey === "CUSTOM" ? curRule.months : DIV_MONTH_PATTERNS[patKey] || [];
-
-      btn.disabled = true;
-      btn.textContent = "저장중";
-      try {
-        const resp = await fetch("/api/dividends", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "upsert", symbol: sym, mode, value, months }),
-        });
-        const resData = await resp.json();
-        if (!resp.ok || resData.error) {
-          alert(resData.error || "배당 설정 저장 실패");
-        } else {
-          state.dividendConfig = resData.dividends;
-          renderDividendsTab();
-        }
-      } catch (e) {
-        alert("배당 설정 저장 중 오류가 발생했습니다.");
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  });
 }
 
 // ==========================================
@@ -3389,6 +3378,18 @@ document.addEventListener("DOMContentLoaded", () => {
       state.dividendTaxMode = btn.getAttribute("data-div-tax") || "after";
       renderDividendsTab();
     });
+  });
+
+  document.getElementById("btnRefreshDividends")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "조회 중...";
+    try {
+      await fetchDividendConfig(true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "실제 배당정보 갱신";
+    }
   });
 
   document.querySelectorAll("#holdingFilterPills .filter-pill").forEach((btn) => {

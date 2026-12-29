@@ -7,5 +7,6 @@ candles_cache.json
 universe_cache.json
 ria_holdings.json
 dividend_config.json
+dividend_cache.json
 *.log
 .DS_Store

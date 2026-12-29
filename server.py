@@ -21,6 +21,7 @@ ENV_FILE = BASE_DIR / ".env"
 RIA_FILE = BASE_DIR / "ria_holdings.json"
 CAPITAL_FILE = BASE_DIR / "capital_ledger.json"
 DIVIDEND_FILE = BASE_DIR / "dividend_config.json"
+DIVIDEND_CACHE_FILE = BASE_DIR / "dividend_cache.json"
 
 TOSS_BASE_URL = "https://openapi.tossinvest.com"
 
@@ -467,26 +468,139 @@ def save_ria_holdings(data):
 
 _CAPITAL_LOCK = threading.RLock()
 _DIVIDEND_LOCK = threading.RLock()
-
-# 주요 국내·미국 종목 및 ETF 기본 배당 추정치 (사용자가 UI에서 언제든 수정 가능)
-DEFAULT_DIVIDEND_PRESETS = {
-    "005930": {"mode": "PER_SHARE", "value": 1444, "months": [4, 5, 8, 11], "note": "삼성전자 분기배당"},
-    "000660": {"mode": "PER_SHARE", "value": 2200, "months": [4, 5, 8, 11], "note": "SK하이닉스 분기배당"},
-    "102110": {"mode": "YIELD_PCT", "value": 2.0, "months": [1, 4, 7, 10], "note": "TIGER 200 분기분배"},
-    "133690": {"mode": "YIELD_PCT", "value": 0.6, "months": [1, 4, 7, 10], "note": "TIGER 미국나스닥100 분기분배"},
-    "360750": {"mode": "YIELD_PCT", "value": 1.2, "months": [1, 4, 7, 10], "note": "TIGER 미국S&P500 분기분배"},
-    "006800": {"mode": "PER_SHARE", "value": 250, "months": [4], "note": "미래에셋증권 연배당"},
-    "263750": {"mode": "YIELD_PCT", "value": 0.0, "months": [], "note": "무배당"},
-    "AAPL": {"mode": "PER_SHARE", "value": 1.00, "months": [2, 5, 8, 11], "note": "Apple 분기배당"},
-    "MSFT": {"mode": "PER_SHARE", "value": 3.32, "months": [3, 6, 9, 12], "note": "Microsoft 분기배당"},
-    "META": {"mode": "PER_SHARE", "value": 2.10, "months": [3, 6, 9, 12], "note": "Meta 분기배당"},
-    "DIS": {"mode": "PER_SHARE", "value": 1.00, "months": [1, 7], "note": "Disney 반기배당"},
-    "TSLA": {"mode": "YIELD_PCT", "value": 0.0, "months": [], "note": "무배당"},
-    "IONQ": {"mode": "YIELD_PCT", "value": 0.0, "months": [], "note": "무배당"},
-}
+_DIVIDEND_AUTO_CACHE = {}  # sym -> {ts, annualPerShare, months, monthlyAmounts, payoutCount, frequencyLabel, source}
+DIVIDEND_CACHE_TTL_SEC = 86400.0  # 24 hours
 
 
-def load_dividend_config():
+def _classify_div_frequency(months):
+    n = len(months or [])
+    if n == 0:
+        return "무배당"
+    if n >= 10:
+        return "월배당"
+    if n == 4:
+        return "분기배당"
+    if n == 2:
+        return "반기배당"
+    if n == 1:
+        return "연배당"
+    return f"연 {n}회"
+
+
+def _fetch_yahoo_dividend_single(symbol: str, currency: str = "KRW") -> dict:
+    sym = str(symbol or "").strip().upper()
+    is_kr = (currency == "KRW") or is_kr_symbol(sym)
+    if is_kr:
+        candidates = [f"{sym}.KS", f"{sym}.KQ"]
+    else:
+        candidates = [sym.replace(".", "-")]
+
+    for y_sym in candidates:
+        url = (
+            f"https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{urllib.parse.quote(y_sym)}?range=1y&interval=1mo&events=div"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            results = (payload.get("chart") or {}).get("result") or []
+            if not results:
+                continue
+            res = results[0]
+            divs_dict = ((res.get("events") or {}).get("dividends") or {})
+            divs = list(divs_dict.values())
+            monthly_map = {}
+            total_amt = 0.0
+            for d in divs:
+                amt = to_float(d.get("amount"), 0.0)
+                ts = d.get("date")
+                if amt <= 0 or not ts:
+                    continue
+                m = datetime.datetime.fromtimestamp(int(ts)).month
+                monthly_map[str(m)] = round(monthly_map.get(str(m), 0.0) + amt, 6)
+                total_amt += amt
+            months = sorted(int(k) for k in monthly_map.keys())
+            return {
+                "symbol": sym,
+                "yahooSymbol": y_sym,
+                "mode": "PER_SHARE",
+                "value": round(total_amt, 4),
+                "annualPerShare": round(total_amt, 4),
+                "months": months,
+                "monthlyAmounts": monthly_map,
+                "payoutCount": len(divs),
+                "frequencyLabel": _classify_div_frequency(months),
+                "source": "YAHOO_AUTO",
+                "ts": time.time(),
+            }
+        except Exception:
+            continue
+
+    return {
+        "symbol": sym,
+        "yahooSymbol": "",
+        "mode": "PER_SHARE",
+        "value": 0.0,
+        "annualPerShare": 0.0,
+        "months": [],
+        "monthlyAmounts": {},
+        "payoutCount": 0,
+        "frequencyLabel": "무배당",
+        "source": "YAHOO_AUTO",
+        "ts": time.time(),
+    }
+
+
+def _load_dividend_auto_cache():
+    global _DIVIDEND_AUTO_CACHE
+    with _DIVIDEND_LOCK:
+        if not _DIVIDEND_AUTO_CACHE and DIVIDEND_CACHE_FILE.exists():
+            try:
+                loaded = json.loads(DIVIDEND_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    _DIVIDEND_AUTO_CACHE = loaded
+            except Exception:
+                _DIVIDEND_AUTO_CACHE = {}
+        return _DIVIDEND_AUTO_CACHE
+
+
+def fetch_auto_dividends(symbol_currency_pairs, force_refresh=False):
+    cache = _load_dividend_auto_cache()
+    now = time.time()
+    to_fetch = []
+    for sym, curr in symbol_currency_pairs:
+        s = str(sym or "").strip().upper()
+        if not s:
+            continue
+        entry = cache.get(s)
+        if force_refresh or not entry or (now - to_float(entry.get("ts"), 0.0) > DIVIDEND_CACHE_TTL_SEC):
+            to_fetch.append((s, curr))
+
+    if to_fetch:
+        unique_fetch = list({s: c for s, c in to_fetch}.items())
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            fetched = list(ex.map(lambda sc: _fetch_yahoo_dividend_single(sc[0], sc[1]), unique_fetch))
+        with _DIVIDEND_LOCK:
+            for item in fetched:
+                cache[item["symbol"]] = item
+            try:
+                _atomic_write_text(
+                    DIVIDEND_CACHE_FILE,
+                    json.dumps(cache, ensure_ascii=False, indent=2),
+                )
+            except Exception:
+                pass
+    return dict(cache)
+
+
+def load_dividend_config(symbol_currency_pairs=None, force_refresh=False):
     with _DIVIDEND_LOCK:
         custom = {}
         if DIVIDEND_FILE.exists():
@@ -496,10 +610,15 @@ def load_dividend_config():
                     custom = loaded.get("symbols") if isinstance(loaded.get("symbols"), dict) else loaded
             except Exception:
                 custom = {}
-        return {
-            "presets": DEFAULT_DIVIDEND_PRESETS,
-            "symbols": custom,
-        }
+    auto_map = (
+        fetch_auto_dividends(symbol_currency_pairs, force_refresh=force_refresh)
+        if symbol_currency_pairs
+        else dict(_load_dividend_auto_cache())
+    )
+    return {
+        "auto": auto_map,
+        "symbols": custom,
+    }
 
 
 def save_dividend_config(symbols_map):
@@ -3196,7 +3315,20 @@ class AppHandler(SimpleHTTPRequestHandler):
                 return
 
             if path == "/api/dividends":
-                self._send_json(load_dividend_config())
+                raw_syms = qval("symbols", "")
+                force = qval("refresh") == "1"
+                pairs = []
+                if raw_syms:
+                    for part in raw_syms.split(","):
+                        part = part.strip()
+                        if not part:
+                            continue
+                        if ":" in part:
+                            s, c = part.split(":", 1)
+                            pairs.append((s.strip().upper(), c.strip().upper()))
+                        else:
+                            pairs.append((part.upper(), "KRW" if is_kr_symbol(part) else "USD"))
+                self._send_json(load_dividend_config(symbol_currency_pairs=pairs, force_refresh=force))
                 return
 
             if path == "/api/orders":
